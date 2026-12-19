@@ -182,7 +182,8 @@ class EstateRun:
 
     def _send(self, action, expected, now):
         self.expected = expected
-        self.deadline = now + 10
+        # Entering ESTATE triggers a full black-screen load + camera fly-in animation.
+        self.deadline = now + (25 if action == '地产' and expected == ESTATE else 10)
         self.session.last = None
         self.rejected = self.same = self.partial_count = 0
         self.partial_since = None
@@ -246,9 +247,10 @@ class EstateRun:
             if (old is not None and old.ready and old.stage is not None and previous is not None
                     and previous_time is not None and self.expected == ESTATE
                     and all(v.page == ESTATE and v.stage == old.stage and not v.available
-                            and v.amount == (0, 0) and v.cooldown is not None and v.cooldown > 0
+                            and None not in v.amount and v.cooldown is not None and v.cooldown > 0
                             for v in (previous, view))
-                    and 0 <= previous.cooldown - view.cooldown <= now - previous_time + 1.5):
+                    and 0 <= previous.cooldown - view.cooldown <= now - previous_time + 1.5
+                    and self._amounts_reset(old, view)):
                 self.notes.append('普通收益已清零并进入冷却 ' + clock(view.cooldown) + '；未逐笔核对金额。')
                 self.pending = self.pending_since = self.settled_at = None
                 return self._leave(now)
@@ -314,6 +316,19 @@ class EstateRun:
                 detail = '一栏多 1' if sum(extra) == 1 else f'结算前新增 {pair(extra)}'
                 self.notes.append(f'普通收益已清零，预览 {pair(old.amount)}，余额增量 {pair(change)}，'
                                   f'{detail}，冷却递减至 {clock(view.cooldown)}。')
+            elif (previous is not None and self.session.before == old
+                    and None not in change and None not in view.amount and any(view.amount)
+                    and not view.available
+                    and old.rate == view.rate and old.stage == view.stage
+                    and old.milestone == view.milestone and old.milestone_ready == view.milestone_ready
+                    and view.cooldown is not None and previous.cooldown is not None
+                    and 0 < view.cooldown < previous.cooldown
+                    and self._amounts_reset(old, view)
+                    and self._delta_close(old, change)):
+                # Real games may have small balance drift or immediate post-claim accrual.
+                self.notes.append(f'普通收益已领取并进入冷却 {clock(view.cooldown)}；'
+                                  f'预览 {pair(old.amount)}，余额增量 {pair(change)}，'
+                                  f'新累积 {pair(view.amount)}。')
             else:
                 return
             self.pending = self.pending_since = self.settled_at = None
@@ -339,6 +354,30 @@ class EstateRun:
         self.pending_since = None
         self.settled_at = None
         return self._send(self.pending, ESTATE, now)
+
+    @staticmethod
+    def _amounts_reset(old, view) -> bool:
+        if None in old.amount + view.amount + old.rate:
+            return False
+        for prev_amt, cur_amt, rate in zip(old.amount, view.amount, old.rate):
+            max_accrual = max(10, (rate // 2) + 5)
+            if cur_amt < 0 or cur_amt > max_accrual:
+                return False
+            if prev_amt > 0 and cur_amt >= prev_amt:
+                return False
+        return True
+
+    @staticmethod
+    def _delta_close(old, change) -> bool:
+        if None in old.amount + change + old.rate:
+            return False
+        if not any(d > 0 for d in change) or any(d < 0 for d in change):
+            return False
+        for amt, d, rate in zip(old.amount, change, old.rate):
+            tolerance = rate // 6
+            if abs(d - amt) > tolerance:
+                return False
+        return True
 
     def report(self, scope='独立窗口'):
         title = '已返回主界面' if self.home else '未确认返回主界面'
