@@ -17,8 +17,21 @@ def order(card):
 def unseen(cards, st):
     """估算用的剩余牌：标准 52 种牌面去掉已见的。重复牌的来源和张数未知，不推测多出的牌；结果不会为负。"""
     known = set(cards) | set(st.get('seen', []))
-    return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
-            for s in 'MRSF' if r+s not in known]
+    counts = Counter(c[0] for c in cards) + Counter(c[0] for c in st.get('seen', []))
+    pool = []
+    for r in advise.RANKS:
+        if st.get('no_face') and r in 'JQK':
+            continue
+        # 兼容双花色重复牌组：同一点数在手牌、已出牌与牌库合计不超过 4 张，避免模拟抽出五条
+        left = max(0, 4 - counts[r])
+        for s in 'MRSF':
+            if left <= 0:
+                break
+            card = r + s
+            if card not in known:
+                pool.append(card)
+                left -= 1
+    return pool
 
 
 def groups(hand, alliance):

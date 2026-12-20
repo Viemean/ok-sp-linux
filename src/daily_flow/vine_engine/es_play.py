@@ -63,7 +63,7 @@ def choose(cards, st, need):
         b = adv.evaluate(combo, state(last, pairs, fives), discards=d)
         return b['分数'], tuple(b['计分牌']), mc.gain(b)
 
-    def rollout(action, deck):                       # same follow-up policy as rollout.search
+    def rollout(action, deck, totals):
         kind, idx, b = action
         hand = tuple(cards); picked = tuple(cards[i - 1] for i in idx)
         p, d, rest = plays, disc, need
@@ -72,8 +72,14 @@ def choose(cards, st, need):
         while True:
             if kind == 'play':
                 rest -= points; p -= 1; pairs += boost[0]; fives += boost[1]
-                if rest <= 0 or not p:
-                    return int(rest <= 0)
+                if rest <= 0:
+                    totals[0] += p
+                    totals[1] += d >= 3
+                    totals[2] += pairs
+                    totals[3] += fives
+                    return 1
+                if not p:
+                    return 0
             else:
                 d -= 1
             end = offset + len(picked)
@@ -81,9 +87,7 @@ def choose(cards, st, need):
             offset = end
             (points, used, boost), combo = max(((score(x, p == 1, d, pairs, fives), x) for x in mc.proposals(hand, owned)),
                                                key=lambda t: t[0][0])
-            if points >= rest:
-                return 1
-            if d and (p == 1 or points * p < rest * .85):
+            if points < rest and d and (p == 1 or points * p < rest * .85):
                 kind = 'discard'
                 _, suits = mc.groups(hand, '同盟' in owned)
                 suit = max(suits.values(), key=len)
@@ -94,19 +98,51 @@ def choose(cards, st, need):
 
     rng = random.Random('|'.join(cards) + f'/{need}/{disc}/{plays}/leftover')
     res = [[0] * len(actions) for _ in range(N)]
+    totals = [[0, 0, 0, 0] for _ in actions]
     for r in range(N):
         deck = rng.sample(pool, len(pool))
         for i, a in enumerate(actions):
-            res[r][i] = rollout(a, deck)
+            res[r][i] = rollout(a, deck, totals[i])
     wins = [sum(row[i] for row in res) for i in range(len(actions))]
     top = max(range(len(actions)), key=lambda i: (wins[i], -i))
     fallback = keep_high(cards, ref, actions, wins, pool)
     if top == 0:
+        if wins[0] == N and plays > 1:
+            return break_tie(cards, s, owned, actions, wins, totals, fallback)
         return fallback
     b_ = sum(1 for row in res if row[top] and not row[0]); c_ = sum(1 for row in res if row[0] and not row[top])
     if b_ - c_ >= MARGIN * N and b_ - c_ >= Z * math.sqrt(max(b_ + c_, 1)):
         return actions[top]
     return fallback
+
+
+def break_tie(cards, st, owned, actions, wins, totals, fallback):
+    """Change only unscored kickers when the same scoring play leaves a better hand."""
+    kind, positions, result = fallback
+    if kind != 'play' or len(positions) == len(result['计分牌']) or fallback not in actions:
+        return fallback
+    try:
+        rnd, total = map(int, st['cur_round'].split('/'))
+    except (KeyError, ValueError, AttributeError):
+        return fallback
+    if not 0 < rnd < total:
+        return fallback
+    growth = [i for i, name in enumerate(('苦修', '双射之冠', '饱和集'), 1) if name in owned]
+    ranks = Counter(c[0] for c in cards)
+    base = actions.index(fallback)
+    best = base
+    for i, (move, idx, score) in enumerate(actions):
+        if wins[i] != N or move != kind or len(idx) != len(positions):
+            continue
+        if any(score[k] != result[k] for k in ('牌型', '计分牌', '分数')):
+            continue
+        if any(ranks[cards[j-1][0]] > 1 for j in set(idx) - set(positions)):
+            continue
+        if any(totals[i][j] < totals[base][j] for j in growth):
+            continue
+        if totals[i][0] > totals[best][0] and totals[i][0] - totals[base][0] >= MARGIN * N:
+            best = i
+    return actions[best]
 
 
 def keep_high(cards, ref, actions, wins, pool):

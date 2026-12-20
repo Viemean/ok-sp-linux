@@ -11,9 +11,11 @@ TARGETS = (150,225,300,1500,2250,3000,4000,6000,8000,10000,15000,20000,25000,375
 CORE = {'双射之冠', '饱和集'}
 MODELED = set('储君之冠 偶合之冠 首秀 上流阶层 加冕 金月之冠 霜雪之冠 血蔷之冠 长风之冠 奇数至上 偶数至上 安可 穷途之冠 '
               '节俭 同谋 双子之冠 双射之冠 孪生之冠 默契之冠 二进之冠 同乐之冠 镜中之冠 血亲之冠 亲与爱 顺与从 流淌之冠 '
-              '承继之冠 最后一战 饱和集 弃子之冠 互斥集 辐射 同盟 跳跃 苦修 特权 白银生长'.split())
+              '承继之冠 最后一战 饱和集 弃子之冠 互斥集 辐射 同盟 跳跃 苦修 特权 白银生长 '
+              '公信之冠 孤行之冠 稳定结构 好事之徒 众者之冠 奇巧之冠 群像'.split())
 IDS = {'穷途之冠': 'qiongtu', '同盟': 'alliance', '辐射': 'radiate', '苦修': 'kuxiu'}
-GROWTH = {'双射之冠': ('red', 8 * 1.5), '饱和集': ('red', 4 * 1.0), '苦修': ('mult', .3 * .5)}
+GROWTH = {'双射之冠': ('red', 8 * 1.5), '饱和集': ('red', 4 * 1.0), '苦修': ('mult', .3 * .5),
+          '孤行之冠': ('red', 8.0), '稳定结构': ('red', 10.0)}
 
 
 @lru_cache(maxsize=32)
@@ -104,10 +106,17 @@ class ValueShop:
                 continue
             n = item['name']
             if n in market.LAGER:
+                # 仅 3 次出牌高压开局（如 02 阿芙）在知情者不足 3 个且现金 < 12 时暂缓买拉格，保留线索买核心知情者
+                if st.get('max_plays', 4) <= 3 and len(st['knowers']) < 3 and self.money < 12 and len(self.targets) - self.rnd >= 4:
+                    continue
                 h, b, r = market.LAGER[n]; a, c = st['levels'].get(h, advise.BASE[h])
                 yield ('buy', slot, None, dict(st, levels=dict(st['levels'], **{h: [a + b, c + r]})), item['price'], 0)
             elif n in MODELED and n not in held:
-                if st.get('no_face') and n in ('加冕', '上流阶层', '首秀', '安可'):
+                if st.get('no_face') and n in ('加冕', '上流阶层', '首秀', '安可', '群像'):
+                    continue
+                if (n == '二进之冠' and '辐射' in held) or (n == '辐射' and '二进之冠' in held):
+                    continue
+                if n == '群像' and not (held & {'上流阶层', '首秀', '安可'}):
                     continue
                 rec = self.rec_for(item)
                 if free > 0:
@@ -134,7 +143,9 @@ class ValueShop:
         free = self.st['slots'] - len(self.st['knowers'])
         if uses_slot and not last:
             pen += p['sigma'] / max(free, 1)
-        return gain - lam * cost - pen + (1e6 if name in CORE else 0), gain
+        # In the last shop there are no future rounds to pay off a growth card.
+        priority = 1e6 if name in CORE and not last else 0
+        return gain - lam * cost - pen + priority, gain
 
 
     def choose(self, shop, rerolls):
@@ -152,6 +163,7 @@ class ValueShop:
         room = (self.st['slots'] > len(self.st['knowers'])
                 or any(self.refund(k) is not None for k in self.st['knowers']))
         reserve = 0 if left == 1 else self.p['reserve']
-        if left > 0 and room and rerolls < self.p['rmax'] and self.money - (4 + rerolls) >= reserve:
+        can_refresh = left == 1 or rerolls < self.p['rmax']
+        if left > 0 and room and can_refresh and self.money - (4 + rerolls) >= reserve:
             return 'reroll', None, None
         return 'leave', None, None

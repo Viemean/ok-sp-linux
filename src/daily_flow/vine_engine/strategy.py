@@ -84,8 +84,7 @@ def draw(cards,st,goal,score):
     keep(lambda i,c:False)
     for suit in (['MR','SF'] if '同盟' in owned else 'MRSF'):
         if sum(c[1] in suit for c in cards)>=3:keep(lambda i,c:c[1] in suit)
-    for r in range(9):
-        runs=advise.RANKS[r:r+5]
+    for runs in ('A2345', *(advise.RANKS[r:r+5] for r in range(9))):  # 含 A-2-3-4-5 低点小顺子
         if len(set(c[0] for c in cards)&set(runs))>=4:
             keep(lambda i,c:c[0] in runs and c[0] not in [p[0] for p in cards[:i]])
     # Preserve a made scoring core while replacing only the kickers.

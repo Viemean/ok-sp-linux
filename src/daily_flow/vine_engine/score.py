@@ -16,7 +16,8 @@ def classify(cards):
     counts=Counter(c[0] for c in cards)
     v=[RANKS.index(c[0]) for c in cards]
     flush=len(cards)==5 and len({c[1] for c in cards})==1
-    straight=len(cards)==5 and len(counts)==5 and max(v)-min(v)==4
+    # 兼容 A-2-3-4-5 低点小顺子
+    straight=len(cards)==5 and len(counts)==5 and (max(v)-min(v)==4 or set(v)=={0,1,2,3,12})
     kind=sorted(counts.values(),reverse=True)
     if straight and flush:return '族中秘闻'
     if kind[0]==4:return '四家族'

@@ -4,6 +4,8 @@
 import re
 from .strategy import names
 WEIGHTS={'二进之冠':13,'双射之冠':16,'同盟':12,'苦修':13,'节俭':14,'加冕':13,'饱和集':10,'穷途之冠':12,
+'公信之冠':15,'孤行之冠':15,'稳定结构':13,'好事之徒':13,'镜中之冠':10,'同乐之冠':10,'众者之冠':9,'流淌之冠':9,
+'奇巧之冠':8,'白银生长':10,'群像':6,
 '辐射':9,'同谋':10,'上流阶层':9,'孪生之冠':11,'双子之冠':8,'最后一战':10,
 '安可':7,'亲与爱':9,'顺与从':8,'跳跃':7,'偶数至上':6,'奇数至上':6,'储君之冠':8,
 '特权':9,'首秀':7,'默契之冠':8,'血亲之冠':7,'偶合之冠':7,'金月之冠':7,'霜雪之冠':7,'长风之冠':7,'血蔷之冠':7}
@@ -36,16 +38,29 @@ def rate(st, n, desc):
         if hand in ('成对','双发') and held&{'双射之冠','孪生之冠','双子之冠','默契之冠'}:w+=4
         if hand=='同族' and held&{'同盟','亲与爱','血亲之冠'}:w+=6
         if hand=='连环' and held&{'跳跃','顺与从'}:w+=5
+        # 前期知情者不足 3 个时克制买低优先拉格，优先保留资金刷新/买入核心知情者
+        if len(held)<3:w-=2
         rec=None
-    elif n in weights and n not in held and slots>0 and not (st.get('no_face') and n in ('加冕','上流阶层','首秀','安可')):  # these need J/Q/K in the deck
-        if n=='二进之冠' and '辐射' in held:return None
+    elif n in weights and n not in held and slots>0 and not (st.get('no_face') and n in ('加冕','上流阶层','首秀','安可','群像')):  # these need J/Q/K in the deck
+        # 辐射使全部打出牌计分，与依赖未计分牌的知情者互斥
+        if n in ('二进之冠','孤行之冠','稳定结构') and '辐射' in held:return None
+        if n=='辐射' and held & {'二进之冠','孤行之冠','稳定结构'}:return None
         w=weights[n]
         rec=dict(id={'穷途之冠':'qiongtu','同盟':'alliance','辐射':'radiate','苦修':'kuxiu'}.get(n,'named'),name=n)
-        if re.search('恐惧[：:]',desc):rec['blue']=50;w+=5
+        if n=='好事之徒':rec['blue']=20;rec['mult']=1.0
+        if re.search('恐惧[：:]',desc):rec['blue']=rec.get('blue',0)+50;w+=5
         if re.search('狡猾[：:]',desc):rec['red']=10;w+=3
         if re.search('[愉怵]悦[：:]',desc):rec['joy']=1.5;w+=6
         if '加冕' in held and n=='安可':w+=9
         if n=='苦修' and rnd>8:w-=6
+        if n=='好事之徒' and rnd>9:w-=5
+        if n=='白银生长' and rnd>6:w-=5
+        if n=='群像' and held & {'上流阶层','首秀','安可'}:w+=8
+        if n=='奇巧之冠' and '奇数至上' in held:w+=4
+        # 03 劳伦（无 J/Q/K）全牌库均为奇偶数，提升奇偶类知情者权重
+        if st.get('no_face') and n in ('偶合之冠','偶数至上','奇数至上','奇巧之冠'):w+=3
+        if n=='同乐之冠' and '同盟' in held:w+=3
+        if n=='流淌之冠' and '跳跃' in held:w+=3
         if n=='安可' and '上流阶层' in held:w+=5
         if n=='亲与爱' and '同盟' in held:w+=5
         if n in ('特权','跳跃','首秀','同盟','金月之冠','长风之冠','血蔷之冠','霜雪之冠','偶合之冠') and '双射之冠' in held:w-=3
