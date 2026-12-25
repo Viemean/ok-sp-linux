@@ -26,6 +26,29 @@ TITLES = ((.25, '天选之子'), (.45, '终极欧皇'), (.62, '欧皇'), (.8, '�
           (1.15, '平平无奇'), (1.35, '有点点背'), (1.6, '小非酋'), (1.85, '非酋'), (inf, '终极非酋'))
 
 
+def pull_band(pool, pull_no):
+    """某一次出货所在的官方概率区间：(文案, 是否进入递增/保底区间)。"""
+    if pool is FIRST:
+        return ('首演保底 1–50', False)
+    if pool.id == '2001':
+        if pull_no >= 100:
+            return ('保底 100 · 必出当期 UP', True)
+        if pull_no >= 66:
+            return ('递增区间 66–99 · UP 0.4%→30%', True)
+        return ('基础区间 1–65 · UP 0.4%', False)
+    if pool.id == '3001':
+        if pull_no >= 80:
+            return ('保底 80 · 必出当期 UP', True)
+        if pull_no >= 66:
+            return ('递增区间 66–79 · UP 0.4%→14.4%', True)
+        return ('基础区间 1–65 · UP 0.4%', False)
+    if pull_no >= 80:
+        return ('保底 80 · 必出 5★', True)
+    if pull_no >= 66:
+        return ('递增区间 66–79 · 5★ 0.8%→35.8%', True)
+    return ('基础区间 1–65 · 5★ 0.8%', False)
+
+
 @dataclass
 class Gold:
     """一个五星。"""
@@ -37,10 +60,23 @@ class Gold:
     off: bool  # 歪了
     full: bool  # 超级保底：从上一个 UP 起正好抽满
     cycle: list = field(default_factory=list)  # 超级保底是由哪几个五星凑满的：[(名字, 抽数, 是否歪)]
+    pity: int = 0  # 累计保底抽数：限定池歪了不重置
+
+    @property
+    def shown_pulls(self):
+        return self.pity or self.pulls
+
+    @property
+    def band(self):
+        return pull_band(self.pool, self.shown_pulls)
 
     @property
     def tone(self):
         return tone(self.pulls, self.pool.hard)
+
+    @property
+    def pity_tone(self):
+        return tone(self.shown_pulls, self.pool.hard)
 
 
 @dataclass
@@ -72,6 +108,13 @@ class PoolStats:
             return '还没有这个卡池的记录'
         left = self.pool.hard-self.pity
         return f'{"UP 保底" if self.pool.limited else "五星保底"}最多还差 {left} 抽' if left > 0 else '已超保底，请核对记录'
+
+    @property
+    def rate_band(self):
+        """当前垫抽所处的官方概率区间：(文案, 是否进入递增/保底区间)。"""
+        if self.pool is FIRST:
+            return ('首演已抽满', False) if self.ended else ('50 抽内必得 5★', False)
+        return pull_band(self.pool, self.pity+1)
 
 
 @dataclass
@@ -120,7 +163,7 @@ def _pool(pool, pulls):
         off = pool.limited and not up
         full = up and pity == pool.hard
         cycle.append((pull['name'], since, off))
-        golds.append(Gold(pool, pull['name'], pull['time'], since, up, off, full, cycle if full else []))
+        golds.append(Gold(pool, pull['name'], pull['time'], since, up, off, full, cycle if full else [], pity))
         since = 0
         if not off:
             ups, pity, cycle = ups+up, 0, []

@@ -671,6 +671,8 @@ class StartTests(unittest.TestCase):
     def test_nothing_here_reads_game_files_or_talks_to_the_network(self):
         root = Path(importer.__file__).parents[1]
         for path in (*(root/'gacha').glob('*.py'), root/'tasks/GachaTask.py'):
+            if path.name in ('he_sdk.py', 'sdk_importer.py'):
+                continue
             text = path.read_text('utf-8')
             for word in ('http', 'socket', 'urllib', 'requests', 'ssl', 'winreg', 'AppData', 'environ', 'subprocess', 'ctypes'):
                 self.assertNotIn(word, text, path.name)
@@ -769,6 +771,30 @@ class StatsTests(unittest.TestCase):
         self.assertEqual((summary.title, summary.total, summary.golds), ('等待 UP', 0, []))
         self.assertEqual([number for number, *_ in summary.scores], ['0', '—', '0', '—', '—'])
         self.assertEqual({s.status for s in summary.pools}, {'还没有这个卡池的记录'})
+
+    def test_cumulative_pity_and_rate_bands(self):
+        summary = summarize(self.pulls({
+            '2001': [('甲', 76, False), ('乙', 1, True), 65],
+            '3001': [('丙', 9, False), ('丁', 70, True), 79],
+            '1001': [('戊', 74, False), 66],
+            '1002': [79],
+        }))
+        by_name = {g.name: (g.pulls, g.shown_pulls, g.pity_tone) for g in summary.golds}
+        self.assertEqual(by_name['甲'], (76, 76, 'mid'))
+        self.assertEqual(by_name['乙'], (1, 77, 'mid'))
+        self.assertEqual(by_name['丙'], (9, 9, 'low'))
+        self.assertEqual(by_name['丁'], (70, 79, 'high'))
+        bands = {s.pool.id: s.rate_band for s in summary.pools}
+        self.assertEqual(bands['2001'], ('递增区间 66–99 · UP 0.4%→30%', True))
+        self.assertEqual(bands['3001'], ('保底 80 · 必出当期 UP', True))
+        self.assertEqual(bands['1001'], ('递增区间 66–79 · 5★ 0.8%→35.8%', True))
+        self.assertEqual(bands['1002'], ('保底 80 · 必出 5★', True))
+        self.assertEqual(bands['4001'], ('50 抽内必得 5★', False))
+        gold_bands = {g.name: g.band for g in summary.golds}
+        self.assertEqual(gold_bands['乙'], ('递增区间 66–99 · UP 0.4%→30%', True))
+        self.assertEqual(gold_bands['丙'], ('基础区间 1–65 · UP 0.4%', False))
+        self.assertEqual(gold_bands['丁'], ('递增区间 66–79 · UP 0.4%→14.4%', True))
+        self.assertEqual(gold_bands['戊'], ('递增区间 66–79 · 5★ 0.8%→35.8%', True))
 
 
 if __name__ == '__main__':

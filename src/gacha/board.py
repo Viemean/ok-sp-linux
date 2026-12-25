@@ -129,7 +129,7 @@ def counted(number, shown):
 class Pools(Painted):
     """卡池列表，点一个就只看那个卡池；选中的底色滑过去。宽的时候竖排在左边，窄的时候排成三列。"""
     picked = Signal(str)
-    HEAD, ROW, SPACE = 46, 76, 4
+    HEAD, ROW, SPACE = 46, 94, 4
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -216,6 +216,9 @@ class Pools(Painted):
         color = 'text_disabled' if stats.ended else BARS[tone(at, stats.pool.hard)]
         bar(painter, QRectF(rect.x(), rect.y()+37, rect.width(), 6), at/stats.pool.hard, color, self.shown)
         write(painter, QRectF(rect.x(), rect.y()+49, rect.width(), 18), stats.status, 12, 'text_secondary')
+        band, hot = stats.rate_band
+        write(painter, QRectF(rect.x(), rect.y()+68, rect.width(), 18), band, 11,
+              'accent' if hot else 'text_tertiary')
 
     def _at(self, point):
         return next((key for key, rect, _ in self.cells() if rect.contains(point)), None) if self.summary else None
@@ -248,7 +251,9 @@ class Pools(Painted):
 def progress(stats):
     """本池抽了多少，离上次五星多远。"""
     words = [f'本池 {stats.total} 抽', f'距上次五星 {stats.since} 抽']
-    return ' · '.join(words+['歪了仍累计 UP 保底']*(stats.since != stats.pity))
+    if stats.pool.id == '1001' and 0 < stats.total < 200:
+        words.append(f'启幕自荐 {stats.total}/200')
+    return ' · '.join(words)
 
 
 class Records(Painted):
@@ -383,8 +388,9 @@ class Records(Painted):
         stamp(painter, QPointF(line.right()-12, line.center().y()), gold)
         number = line.adjusted(0, 0, -34, 0)
         unit = write(painter, number.translated(0, 1), ' 抽', 12, 'text_secondary', align=RIGHT)
-        color = DIGITS['full'] if gold.full else 'text' if weapon else DIGITS[gold.tone]
-        write(painter, number.adjusted(0, 0, -unit, 0), str(gold.pulls), 17, color, BOLD, RIGHT)
+        shown = gold.shown_pulls
+        color = DIGITS['full'] if gold.full else 'text' if weapon else DIGITS[gold.pity_tone]
+        write(painter, number.adjusted(0, 0, -unit, 0), str(shown), 17, color, BOLD, RIGHT)
         text = QRectF(line.x(), line.center().y()-(10 if weapon else 21), number.right()-line.x()-64, 20)
         used = write(painter, text, gold.name, color=FIVE, weight=BOLD)+8
         if gold.up:
@@ -395,7 +401,7 @@ class Records(Painted):
             if gold.full:
                 filled_bar(painter, slot, gold, grown)
             else:
-                bar(painter, slot, gold.pulls/gold.pool.hard, BARS[gold.tone], grown)
+                bar(painter, slot, shown/gold.pool.hard, BARS[gold.pity_tone], grown)
         if len(gold.cycle) > 1:
             self._full(painter, QRectF(text.x(), line.bottom()-2, rect.right()-text.x(), 18), gold)
 
@@ -416,7 +422,8 @@ class Records(Painted):
         write(painter, line, gold.name, color=FIVE, weight=BOLD)
         write(painter, line.translated(0, 19), day(gold.time), 11, 'text_tertiary')
         count = line.translated(0, 45)
-        used = write(painter, count, str(gold.pulls), 19, DIGITS['full' if gold.full else gold.tone], BOLD)
+        shown = gold.shown_pulls
+        used = write(painter, count, str(shown), 19, DIGITS['full' if gold.full else gold.pity_tone], BOLD)
         write(painter, count.adjusted(used+4, 2, 0, 2), '抽', 12, 'text_secondary')
         if gold.up:
             up_mark(painter, line.right()-24, count.center().y()+1)
@@ -473,8 +480,8 @@ class Detail(Popover):
         name = Label(gold.name, 'subtitle')
         name.setStyleSheet(f'color: {paint(FIVE).name()}')
         first.addWidget(name, 1)
-        number = Label(f'{gold.pulls} 抽', 'subtitle')
-        tone = 'full' if gold.full else gold.tone
+        number = Label(f'{gold.shown_pulls} 抽', 'subtitle')
+        tone = 'full' if gold.full else gold.pity_tone
         color = 'text' if gold.pool.weapon and not gold.full else DIGITS[tone]
         number.setStyleSheet(f'color: {paint(color).name()}')
         first.addWidget(number)
@@ -483,6 +490,14 @@ class Detail(Popover):
         words.addLayout(first)
         words.addWidget(Label(gold.pool.name+' · UP'*gold.up, 'secondary'))
         words.addWidget(Label(f'{day(gold.time)} {gold.time[11:16]}', 'secondary'))
+        band, hot = gold.band
+        band_label = Label(f'出货区间：{band}', 'secondary')
+        if hot:
+            band_label.setStyleSheet(f'color: {paint("accent").name()}')
+        words.addWidget(band_label)
+        if gold.shown_pulls != gold.pulls:
+            words.addSpacing(4)
+            words.addWidget(Label(f'距上一个五星 {gold.pulls} 抽', 'secondary'))
         if gold.full:
             words.addSpacing(6)
             full = Label(f'超级保底 · 累计 {gold.pool.hard} 抽', 'strong')

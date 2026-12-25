@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "ok-script-linux",
+    "cryptography>=42",
 ]
 
 [dependency-groups]

@@ -1,4 +1,5 @@
 """「抽卡总结」页：一键导入游戏里的破幕记录，看总览、保底和每个五星。导入由任务去做，页面在后台线程里等，不会卡。"""
+import sys
 import threading
 import time
 
@@ -21,14 +22,21 @@ SIDE = 288  # 左边卡池列表的宽度
 CRYSTALS = 160  # 一抽的水晶
 
 
+def _default_importer():
+    if sys.platform != 'win32':
+        from src.gacha.sdk_importer import run as sdk_run
+        return sdk_run
+    return run
+
+
 class GachaPage(QWidget):
     progress = Signal(object, int, int)  # 卡池、第几页、已读几条
     finished = Signal(object)
 
-    def __init__(self, store=None, importer=run, parent=None):
+    def __init__(self, store=None, importer=None, parent=None):
         super().__init__(parent)
         self.setObjectName('ok_sp_gacha')
-        self.store, self._import = store or Store(), importer
+        self.store, self._import = store or Store(), importer or _default_importer()
         self.uid, self._stop = '', None  # _stop 有值就是正在导入
         self._build()
         self.progress.connect(self._show_progress)
@@ -58,6 +66,7 @@ class GachaPage(QWidget):
         self.hero = Hero()
         self.hero.clicked.connect(self._explain)
         page.addWidget(self.hero)
+        page.addWidget(self._rules_card())
         page.addWidget(self._body())
         page.addWidget(self._empty(), 1)
         page.addStretch(0)
@@ -108,6 +117,36 @@ class GachaPage(QWidget):
         row.addWidget(self.todo, 1)
         self.notice.hide()
         return self.notice
+
+    def _rules_card(self):
+        """默认折叠的概率区间与保底说明。"""
+        self.rules_card = Card(look='inset')
+        box = QVBoxLayout(self.rules_card)
+        box.setContentsMargins(14, 8, 14, 8)
+        box.setSpacing(6)
+        self.rules_toggle = Button('概率区间与保底规则 ▸', variant='subtle')
+        self.rules_toggle.setStyleSheet('text-align: left; padding: 2px 4px;')
+        self.rules_toggle.clicked.connect(self._toggle_rules)
+        box.addWidget(self.rules_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.rules_body = QWidget()
+        lines = QVBoxLayout(self.rules_body)
+        lines.setContentsMargins(6, 2, 6, 4)
+        lines.setSpacing(4)
+        for text in (
+            '限时剧目（限定角色）：基础 5★ 0.8%（常驻 0.4% + UP 0.4%），综合 5★ 1.63% / UP 1.4%；第 66 抽起 UP 概率递增至第 99 抽 30%；至多 100 抽必出当期 UP。',
+            '限时独白（限定武器）：基础 5★ 0.8%（常驻 0.4% + UP 0.4%），综合 5★ 1.75% / UP 1.5%；第 66 抽起 UP 概率递增至第 79 抽 14.4%；至多 80 抽必出当期 UP。',
+            '固定剧目（常驻角色）：基础 5★ 0.8%，综合 1.8%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★；累计 200 抽可在「启幕自荐」自选 1 名（永久仅一次）。',
+            '固定独白（常驻武器）：基础 5★ 0.8%，综合 1.8%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★。',
+        ):
+            lines.addWidget(Label(text, 'secondary', word_wrap=True))
+        self.rules_body.hide()
+        box.addWidget(self.rules_body)
+        return self.rules_card
+
+    def _toggle_rules(self):
+        opened = not self.rules_body.isVisible()
+        self.rules_body.setVisible(opened)
+        self.rules_toggle.setText('概率区间与保底规则 ▾' if opened else '概率区间与保底规则 ▸')
 
     def _empty(self):
         """还没有记录时的大卡，照小程序首页：正中是说明和导入按钮。"""
@@ -235,7 +274,8 @@ class GachaPage(QWidget):
         """不在导入时的文字和按钮。"""
         self.when.setText(f'上次导入 {moment(self.saved)}' if self.saved else '')
         self.empty_title.setText('我的抽卡记录')
-        self.empty_text.setText('打开游戏，点一下就能导入\n记录只存在这台电脑上')
+        self.empty_text.setText('打开游戏，点一下就能导入\n记录只存在这台电脑上' if sys.platform == 'win32'
+                                else '登录过游戏即可导入，不占用任务窗口\n记录只存在这台电脑上')
         self._set_buttons('一键导入', 'download', 'primary')
         self.steps.set(-1)
         self.empty_steps.set(-1)
@@ -330,7 +370,8 @@ class GachaPage(QWidget):
 
     def _show_progress(self, pool, number, count):
         text, steps = (self.when, self.steps) if self.uid else (self.empty_text, self.empty_steps)
-        text.setText(f'正在读取{pool.name} · 第 {number} 页 · {count} 条' if pool else '正在打开游戏里的破幕记录')
+        idle = '正在打开游戏里的破幕记录' if sys.platform == 'win32' else '正在读取本地登录态并连接破幕记录'
+        text.setText(f'正在读取{pool.name} · 第 {number} 页 · {count} 条' if pool else idle)
         steps.set(POOLS.index(pool) if pool else 0, count)
 
     def _done(self, result):

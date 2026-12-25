@@ -1,6 +1,7 @@
 """抽卡总结页离屏测试：记录是编的，导入换成假的，不启动游戏。"""
 import importlib.util
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -81,7 +82,8 @@ class GachaPageTests(unittest.TestCase):
         self.assertFalse(page.hero.isVisible() or page.body.isVisible() or page.button.isVisible())
         with patch('src.gacha.page.threading.Thread'):
             page._press()
-        self.assertEqual(page.empty_text.text(), '正在打开游戏里的破幕记录')
+        expected = '正在打开游戏里的破幕记录' if sys.platform == 'win32' else '正在读取本地登录态并连接破幕记录'
+        self.assertEqual(page.empty_text.text(), expected)
         page._stop = None
         page.empty_button.click()
         self.settle(lambda: '20' in page.empty_text.text())
@@ -174,7 +176,7 @@ class GachaPageTests(unittest.TestCase):
             self.assertEqual(seen['灰姑娘'][0:3:2], ['灰姑娘', '限定角色 · UP'])
             self.assertEqual(seen['灰姑娘'][-2:], ['超级保底 · 累计 100 抽', '海基 62 抽（歪）+ 灰姑娘 38 抽'])
             self.assertEqual(seen['海基'][-1], 'UP 保底继续累计')
-            self.assertNotIn('UP', ' '.join(seen['海基'][:-1]))
+            self.assertNotIn('UP', ' '.join(word for word in seen['海基'][:-1] if not word.startswith('出货区间：')))
             page.pools.pick('' if page.pools.current else '2001')
             self.assertIsNone(page.records.detail)  # 换了内容就收起来
 
