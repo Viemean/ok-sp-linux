@@ -18,7 +18,7 @@
   <img alt="v0.0.37 正式版" src="https://img.shields.io/badge/stable-v0.0.37-238636">
 </p>
 
-<p align="center"><a href="docs/README.en.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="docs/README.en.md">English</a> · <strong>简体中文</strong> · <a href="README.linux.md">Linux 运行说明</a></p>
 <p align="center">
   <a href="#下载与更新">下载与更新</a> ·
   <a href="https://github.com/Xicheng-Z/ok-sp/releases/latest">最新正式版</a> ·
