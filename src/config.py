@@ -30,6 +30,7 @@ MANUAL_TASKS = (
     ('src.tasks.CombatTask', 'CombatTask'),
     ('src.tasks.TrainingTask', 'TrainingTask'),
     ('src.tasks.ActivityTask', 'CoffeeTask'),
+    ('src.tasks.ActivityTask', 'CoffeeIdleTask'),
     ('src.tasks.ActivityTask', 'VineTask'),
     ('src.tasks.HotelTask', 'HotelTask'),
     ('src.tasks.BountyTask', 'BountyTask'),
@@ -42,6 +43,7 @@ PAGE_TASKS = (('src.tasks.GachaTask', 'GachaTask'),)
 # 实时辅助：开着就一直看画面，出现对应场景才动手。默认都不开。
 ASSIST_TASKS = (
     ('src.tasks.AssistTask', 'CombatAssist'),
+    ('src.tasks.AssistTask', 'AxisTask'),
     ('src.tasks.AssistTask', 'StoryAssist'),
     ('src.tasks.AssistTask', 'TravelAssist'),
 )

@@ -117,29 +117,26 @@ def healed(frame, task):
     return '已恢复100%' in ''.join(_read(frame, task, 700, 130, 1220, 185))
 
 
+def event_waiting(frame, task):
+    """这间是随机事件，还没开始。"""
+    return (getattr(frame, 'shape', ())[:2] == (1080,1920)
+            and ''.join(_read(frame,task,72,287,365,328)) == '与目标交互后进行随机事件')
+
+
+EVENT_START = '电话开启随机事件', 'f'
+
+
 def event_target(frame, task):
-    """只按当前任务提示接近蓝色目标，不把事件门或商人当交互点。"""
-    if getattr(frame, 'shape', ())[:2] != (1080,1920):
-        return None
-    if ''.join(_read(frame,task,72,287,365,328)) != '与目标交互后进行随机事件':
+    """随机事件还没开始：提示在手边就按 F，否则走过去。"""
+    if not event_waiting(frame, task):
         return None
     option = ''.join(_read(frame,task,1050,537,1300,590))
     if option == '开启事件' and f_prompt(frame):
-        return '电话开启随机事件','f'
+        return EVENT_START
     key = ''.join(_read(frame,task,920,540,970,585))
-    if key or option:
-        if key == 'F' and option == '开启事件' and ''.join(_read(frame,task,870,505,1310,610)) == 'F开启事件':
-            return '电话开启随机事件','f'
-        return None
-    marker = phone_marker(frame)
-    if marker is None:
-        return None
-    offset,width = marker
-    if width>=40 and 90<abs(offset)<=360:
-        return '横移靠近电话', 'phone_a' if offset<0 else 'phone_d'
-    if abs(offset) > 90:
-        return '对准事件电话', 'phone_left' if offset < 0 else 'phone_right'
-    return '靠近随机事件','event_step'
+    if key == 'F' and option == '开启事件' and ''.join(_read(frame,task,870,505,1310,610)) == 'F开启事件':
+        return EVENT_START
+    return '走向随机事件','event'
 
 
 EVENT_CONTINUE = ('关闭事件增益展示', (960, 950))
@@ -489,25 +486,6 @@ def phone_dialogue(frame, task, room, *, begun=False):
     return None
 
 
-def phone_marker(frame):
-    """唯一蓝白图标相对角色前进线的偏差，接近后向左补偿越肩视角。"""
-    import cv2
-    b,g,r = cv2.split(frame[100:520,200:1700,:3].astype('int16'))
-    mask = ((b>135)&(b-r>30)&(b>g)).astype('uint8')
-    groups = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_RECT,(7,7)))
-    targets = [(int(x+w//2)+200,int(w),int(n)) for x,y,w,h,n in cv2.connectedComponentsWithStats(groups)[2][1:]
-               if 18<=w<=78 and 14<=h<=75 and .75*h<=w<=1.65*h and n>=150
-               and (r[y:y+h,x:x+w]>145).sum()>90]
-    if not targets:
-        return None
-    if len(targets) > 1:
-        targets.sort(key=lambda t: t[2], reverse=True)
-        if targets[0][2] < 3 * targets[1][2]:
-            return None
-    center,width,_ = targets[0]
-    return center - max(710,min(845,935-4*width)),width
-
-
 def gold_confirm(frame, task) -> bool:
     """右下角亮着的金色「F 确认」，费用栏是空的。单独一个 F 读字常漏掉，画面不动就一直漏，这时认键帽图案。"""
     label = ''.join(_read(frame, task, *CHOICE_LABEL))
@@ -638,6 +616,14 @@ def pause_save_action(frame, task) -> tuple[str, tuple[int, int]] | None:
     if row1 == '继续' and row2 == '保留进度' and row3 == '退出战斗':
         return '保留进度', (210, 898)
     return None
+
+
+def pause_elsewhere(frame, task):
+    """暂停页出来了，上面却没有「保留进度」：不是旅馆里的战斗。"""
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920) or '暂停中' not in ''.join(_read(frame, task, 40, 40, 380, 160)):
+        return False
+    rows = ''.join(_read(frame, task, 100, 600, 360, 1030))
+    return '继续' in rows and not re.search('保留|进度', rows)
 
 
 ABORT_EXIT = ('退出住宿中止结算', (795, 989))

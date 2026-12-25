@@ -1,7 +1,8 @@
 from time import monotonic
 import sys
 
-from ok import BaseTask, og
+from ok import og
+from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 import psutil
 
@@ -25,7 +26,7 @@ else:
     _ERROR_TYPES = estate_error_types()
 
 
-class AutoEstateTask(BaseTask):
+class AutoEstateTask(BaseSPTask):
     scope = '独立窗口'
     live = False
 
