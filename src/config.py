@@ -99,7 +99,10 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
         'ocr': {'auto_simplify': True, 'default': {'lib': 'onnxocr', 'params': {'use_openvino': True}}},
         'template_matching': {'coco_feature_json': 'assets/features.json', 'template_folder': 'assets/templates'},
         'about': 'QQ 交流群 698130590\n基于 ok-script（Copyright 2026 ok-oldking）\nhttps://github.com/ok-oldking/ok-script',
-        'links': {'default': {'github': 'https://github.com/Xicheng-Z/ok-sp'}},
+        'links': {'default': {'github': 'https://github.com/Xicheng-Z/ok-sp' if sys.platform == 'win32'
+                                          else 'https://github.com/Viemean/ok-sp-linux'}},
+        **({} if sys.platform == 'win32' else
+           {'git_update': {'upstream_url': 'https://github.com/Viemean/ok-sp-linux.git'}}),
         'onetime_tasks': [list(item) for item in (*MANUAL_TASKS, *PAGE_TASKS)] if not diagnostics else [
                           ['src.tasks.ConnectionCheckTask', 'ConnectionCheckTask'],
                           ['src.tasks.PreviewTask', 'PreviewTask'], ['src.tasks.ScreenReadTask', 'ScreenReadTask'],
