@@ -1,0 +1,4 @@
+[submodule "ok"]
+	path = ok
+	url = https://github.com/Viemean/ok-script-linux.git
+	branch = master
