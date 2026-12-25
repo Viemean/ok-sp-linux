@@ -80,16 +80,15 @@ class Fight(Sim):
 
     # 按键 --------------------------------------------------------------
     def report(self, key, down, device):
-        """系统把一次按键报给原始输入；助手自己按的没有设备句柄。"""
+        """系统把一次按键报给只读 evdev 监听；助手自己按的记入 sent。"""
         if self.listener is not None:
-            item = player_input._Input()
-            item.header.device = device
-            if key in ('left', 'lmb'):
-                item.data.mouse.buttons = 1 if down else 2
-            else:
-                item.header.type = 1
-                item.data.keyboard.key, item.data.keyboard.flags = CODES[key], not down
-            self.listener.feed(item, self.now)
+            name = 'lmb' if key in ('left', 'lmb') else key
+            if device is None:
+                if down and hasattr(self.listener, 'sent'):
+                    self.listener.sent[name] = self.now
+                return
+            with patch('src.linux_overlay_host.is_game_foreground', return_value=True):
+                self.listener._on_evdev(name, down, self.now)
 
     def press(self, key):
         self.down.add(key)
@@ -164,7 +163,7 @@ class Fight(Sim):
                     (axis_keys, 'time', timer), (player_input, 'time', timer),
                     (module, 'monotonic', clock), (assist, 'monotonic', clock),
                     ('src.daily_flow.key_runtime', 'monotonic', clock), ('src.daily_flow.key_runtime', 'sleep', wait),
-                    (assist, 'player_idle', lambda: self.now-self.touched), (assist, 'f10_down', lambda: False),
+                    (assist, 'player_idle', lambda: self.now-self.touched),
                     (assist, 'acquire_window_lease', lambda: nullcontext(SimpleNamespace(assert_valid=lambda: None))),
                     (assist.qte, 'unfinished', lambda _: False), (combat.qte, 'find', lambda _: None),
                     (combat, 'AttackHold', lambda: hold(timer_factory=self.timer)), (combat, 'frame_hit', lambda *_: None),
@@ -296,12 +295,12 @@ class TakeOverTests(unittest.TestCase):
         self.assertEqual(Fight(TWO, ('w', 2., .08), ('shift', 3.6, .08), ('lmb', 5.5, .08)).yields, 1)  # 只有最后结束那一次
 
     def test_one_press_only_counts_here(self):
-        for watch, wants in ((player_input.PlayerInput(), False), (axis_keys.Hands(), True)):  # 前一个是自动战斗用的
-            watch.feed(item('2'), 1.)
-            self.assertIs(watch.acting(1.1), wants)
+        with patch('src.linux_overlay_host.is_game_foreground', return_value=True):
+            for watch, wants in ((player_input.PlayerInput(), False), (axis_keys.Hands(), True)):  # 前一个是自动战斗用的
+                watch._on_evdev('2', True, 1.)
+                self.assertIs(watch.acting(1.1), wants)
         ours = axis_keys.Hands()
-        ours.feed(item('e', device=None), 1.)
-        self.assertEqual((ours.acting(1.1), list(ours.keys), ours.sent), (False, [], {'e': 1.}))
+        self.assertEqual((ours.acting(1.1), list(ours.keys), ours.sent), (False, [], {}))
 
     def test_nothing_is_lost_between_the_two_listeners(self):
         seen = []

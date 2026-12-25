@@ -45,9 +45,13 @@ class Order:
 def run(store, progress, stop):
     """页面在后台线程里调用：让任务去游戏里读，等它读完、停下或被取消。progress(卡池, 第几页, 已读几条)。"""
     from ok import og
-    from src.start_queue import busy
+    from src.daily_flow.actions import default_lease_manager
     controller, task = og.app.start_controller, og.executor.get_task_by_class_name('GachaTask')
-    if controller.starting or busy(og.executor):
+    onetime = getattr(og.executor, 'onetime_tasks', ()) or ()
+    onetime_busy = any(getattr(t, 'enabled', False) or t is getattr(og.executor, 'current_task', None) for t in onetime)
+    if (controller.starting or onetime_busy
+            or getattr(og.executor, 'current_job', None) is not None
+            or default_lease_manager().held):
         return Result(problem=PROBLEMS['busy'])
     order = task.order = Order(store, progress)
     controller.start(task)

@@ -21,10 +21,10 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动战斗'
-        self.description = '进入限时战斗后运行，自动检查简化模式。按住 F10 停止。'
+        self.description = '进入限时战斗后运行，自动检查简化模式。按启停热键停止（默认 F9）。'
         self.instructions = ('进入限时战斗后运行。会先检查简化模式。默认长按左键普攻，'
                              '看到时缓中央的化解或闪避提示时按一次右键或 Shift；Q/E 默认交给游戏处理。'
-                             '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '窗口失焦、遮挡、手动操作或按启停热键（默认 F9）时停止并松开按键。')
         # 普攻、格挡、闪避默认开启；开场锁敌、无计时战斗和 Q/E 默认关闭。已保存的选择保持不变。
         self.default_config.update({ATTACK: True, OPTIONAL['parry']: True, OPTIONAL['dodge']: True,
                                     combat.FINISH: False, LOCK_ONCE: False, SINGLE: False, '大招 Q': False, '技能 E': False,

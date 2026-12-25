@@ -13,27 +13,11 @@ _OWNED_VK = {
 
 
 def _manual_guard(owned, native=None):
-    # OK 的 shift 在 Windows 上使用左 Shift。右 Shift 始终视为人工介入。
-    if getattr(native, 'is_child_session', False) or getattr(native, 'uses_driver_guard', False):
-        # The child-session probe reports held keys in the game's session, not the host.
-        # Keys the driver itself holds are passed as owned; anything else stops.
-        down = set(native.manual_keys_pressed())
-        allowed = set()
-        for key in owned:
-            allowed |= _OWNED_VK.get(key, set())
-        if down - allowed:
-            raise RuntimeError('检测到手动按键或鼠标操作，停止骑术控制')
-        return
-    from win32api import GetAsyncKeyState
-
-    # Keep the ordinary host-mode guard exactly as upstream: only the original
-    # blocked keys and unowned driving keys. Do not widen it with E/Q, side
-    # mouse buttons or F10 here.
-    blocked = [1, 2, 4, 17, 18, 27, 32, 70, 83, 91, 92, 0xA1]
-    if 'shift' not in owned:
-        blocked.extend((16, 0xA0))
-    blocked.extend(code for key, code in (('w', 87), ('a', 65), ('d', 68)) if key not in owned)
-    if any(GetAsyncKeyState(code) & 0x8000 for code in blocked):
+    down = set(native.manual_keys_pressed()) if native is not None and hasattr(native, 'manual_keys_pressed') else set()
+    allowed = set()
+    for key in owned:
+        allowed |= _OWNED_VK.get(key, set())
+    if down - allowed:
         raise RuntimeError('检测到手动按键或鼠标操作，停止骑术控制')
 
 

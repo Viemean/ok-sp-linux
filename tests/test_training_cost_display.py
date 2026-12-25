@@ -68,7 +68,7 @@ class StandaloneTrainingDisplayTests(unittest.TestCase):
         instructions = getattr(self.task, 'instructions', None) or ''
         self.assertIn('默认单倍 30', instructions)
         self.assertIn('双倍 60', instructions)
-        self.assertIn('F10', self.task.description)
+        self.assertIn('F9', self.task.description)
         self.assertEqual((self.task.default_config[tr.RUNS], self.task.default_config[tr.BUDGET]), (1, 0))
 
     def test_estimate_is_shown_before_training_and_reasons_block_promise(self):

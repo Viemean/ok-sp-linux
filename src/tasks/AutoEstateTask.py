@@ -1,10 +1,8 @@
 from time import monotonic
-import sys
 
 from ok import og
 from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
-import psutil
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.estate_runner import estate_error_types, run_estate_cycle
@@ -13,17 +11,7 @@ from src.daily_flow.journal import ActionJournal, NoPendingJournal
 from src.estate_run import EstateRun
 from src.tasks.EstateTask import read_estate
 
-# [LINUX-PORT-CRITICAL] Avoid importing Windows-only estate_local/estate_live/pywintypes on Linux
-if sys.platform == 'win32':
-    import pywintypes
-    from src.estate_local import LocalInput, guard
-    from src.estate_live import integrity
-    _ERROR_TYPES = (RuntimeError, OSError, psutil.Error, pywintypes.error)
-else:
-    LocalInput = None
-    guard = None
-    integrity = None
-    _ERROR_TYPES = estate_error_types()
+_ERROR_TYPES = estate_error_types()
 
 
 class AutoEstateTask(BaseSPTask):
@@ -47,22 +35,10 @@ class AutoEstateTask(BaseSPTask):
                         journal.assert_clear()
                         driver = self.executor.interaction.estate_input()
                     else:
-                        if LocalInput is None:
-                            raise RuntimeError('独立测试窗口仅支持 Windows；Linux 请使用「自动地产收益领取」。')
-                        driver = LocalInput(self.executor.method)
+                        raise RuntimeError('独立测试窗口已移除，请使用「自动地产收益领取」。')
                     if self.live:
-                        if getattr(driver, 'is_child_session', False):
-                            self.info_set('交互方式', '子会话 WGC / 子会话 agent 键鼠')
-                            self.info_set('目标窗口', f'{driver.identity.title} {driver.size[0]}×{driver.size[1]}')
-                            self.info_set('权限级别（子会话 agent）',
-                                          '管理员' if driver.identity.elevated else '普通')
-                        elif getattr(driver, 'uses_driver_guard', False):
-                            self.info_set('交互方式', 'Gamescope Vulkan / libei')
-                            self.info_set('目标窗口', f'{driver.identity.title} {driver.size[0]}×{driver.size[1]}')
-                        else:
-                            self.info_set('交互方式', 'WGC / OK Pynput 前台')
-                            self.info_set('权限级别（助手 / 目标）',
-                                          f'{integrity(psutil.Process().pid)} / {integrity(driver.identity.pid)}')
+                        self.info_set('交互方式', 'Gamescope Vulkan / libei')
+                        self.info_set('目标窗口', f'{driver.identity.title} {driver.size[0]}×{driver.size[1]}')
 
                     gate = FrameGate()
 

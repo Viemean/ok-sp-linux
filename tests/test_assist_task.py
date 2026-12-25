@@ -32,8 +32,8 @@ class Probe(module.Assist):
 
 
 class AssistTests(unittest.TestCase):
-    def run_twice(self, task, idle=5, f10=(False, False, False)):
-        with patch.object(module, 'player_idle', return_value=idle), patch.object(module, 'f10_down', side_effect=f10):
+    def run_twice(self, task, idle=5):
+        with patch.object(module, 'player_idle', return_value=idle):
             return task.run(), task.run()
 
     def test_takes_over_only_after_two_sightings_and_a_quiet_player(self):
@@ -85,7 +85,7 @@ class AssistTests(unittest.TestCase):
             log_info = lambda self, text: None
             run = lambda self: module.StoryAssist.run(self)
         with patch.object(module, 'last_input_tick', return_value=100) as tick, \
-                patch.object(module, 'player_idle', return_value=5), patch.object(module, 'f10_down', return_value=False):
+                patch.object(module, 'player_idle', return_value=5):
             task = Story(RuntimeError('点击目标被遮挡，停止点击。'))
             for _ in range(6):
                 task.run()
@@ -130,7 +130,7 @@ class AssistTests(unittest.TestCase):
         with patch.object(qte, 'monotonic', lambda: now[0]), patch.object(qte, 'yellow', return_value=False), \
                 patch.object(qte, 'find', side_effect=lambda _: (600, 720) if shown[0] else None), \
                 patch.object(module.story, 'skip_button', return_value=(0., None)), \
-                patch.object(module, 'player_idle', return_value=5), patch.object(module, 'f10_down', return_value=False):
+                patch.object(module, 'player_idle', return_value=5):
             def rounds(count):
                 for _ in range(count):
                     task.run()

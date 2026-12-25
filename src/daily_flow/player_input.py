@@ -1,68 +1,43 @@
-"""玩家最近一次键盘或鼠标输入。只读系统记录，不发送输入。"""
-import ctypes
-import sys
-import threading
+"""玩家最近一次键盘或鼠标输入。基于只读 Linux evdev 监听，不拦截、不发送输入。"""
 import time
 from collections import deque
 
+from src import linux_input_watch, linux_overlay_host
 
-class _LastInput(ctypes.Structure):
-    _fields_ = [('cbSize', ctypes.c_uint), ('dwTime', ctypes.c_uint)]
+_KEY_CODES = {
+    '1': 0x31, '2': 0x32, '3': 0x33, '4': 0x34,
+    'w': 0x57, 'a': 0x41, 's': 0x53, 'd': 0x44,
+    'e': 0x45, 'q': 0x51, 'f': 0x46, 'esc': 0x1B, 'space': 0x20,
+    'shift': 0x10, 'rshift': 0xA1, 'ctrl': 0x11, 'rctrl': 0xA3,
+    'alt': 0x12, 'ralt': 0xA5,
+}
+_MOUSE_BUTTONS = {'lmb': 1, 'rmb': 2, 'mmb': 4, 'mb4': 0x10, 'mb5': 0x40}
 
 
 def last_input_tick():
-    """最后一次输入的系统时刻（毫秒）。只用来比较前后是否变化。"""
-    if sys.platform != 'win32':
-        # Gamescope + libei 隔离游戏会话与宿主桌面键鼠，不依赖 Win32 Raw Input 或物理 evdev。
+    """最后一次物理输入的时间戳（毫秒）；游戏不在前台时返回 0。"""
+    if not linux_overlay_host.is_game_foreground():
         return 0
-    info = _LastInput(ctypes.sizeof(_LastInput), 0)
-    ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
-    return info.dwTime
+    ts = linux_input_watch.last_input_time()
+    return int(ts * 1000) if ts > 0 else 0
 
 
 def player_idle():
-    """距最后一次键盘或鼠标输入的秒数。"""
-    if sys.platform != 'win32':
+    """距最后一次物理键盘或鼠标输入的秒数；游戏不在前台时不阻塞后台任务。"""
+    if not linux_overlay_host.is_game_foreground():
         return float('inf')
-    return ((ctypes.windll.kernel32.GetTickCount() - last_input_tick()) & 0xffffffff) / 1000
-
-
-class _Device(ctypes.Structure):
-    _fields_ = [('page', ctypes.c_ushort), ('usage', ctypes.c_ushort), ('flags', ctypes.c_uint), ('target', ctypes.c_void_p)]
-
-
-class _Header(ctypes.Structure):
-    _fields_ = [('type', ctypes.c_uint), ('size', ctypes.c_uint), ('device', ctypes.c_void_p), ('param', ctypes.c_void_p)]
-
-
-class _Mouse(ctypes.Structure):
-    _fields_ = [('flags', ctypes.c_ushort), ('buttons', ctypes.c_uint), ('raw', ctypes.c_uint),
-                ('x', ctypes.c_long), ('y', ctypes.c_long), ('extra', ctypes.c_uint)]
-
-
-class _Keyboard(ctypes.Structure):
-    _fields_ = [('code', ctypes.c_ushort), ('flags', ctypes.c_ushort), ('reserved', ctypes.c_ushort),
-                ('key', ctypes.c_ushort), ('message', ctypes.c_uint), ('extra', ctypes.c_uint)]
-
-
-class _Data(ctypes.Union):
-    _fields_ = [('mouse', _Mouse), ('keyboard', _Keyboard)]
-
-
-class _Input(ctypes.Structure):
-    _fields_ = [('header', _Header), ('data', _Data)]
+    ts = linux_input_watch.last_input_time()
+    if ts <= 0:
+        return float('inf')
+    return max(0.0, time.monotonic() - ts)
 
 
 class PlayerInput:
-    """接手期间留意玩家亲手的键盘和鼠标操作，持续操作才算要接管，碰一两下不算。
-
-    用系统的原始输入（Raw Input），不装钩子、不拦截、不改动输入。SendInput 等程序模拟的输入没有设备句柄，
-    因此助手自己的按键不会被算作玩家操作。精确式触摸板和部分远程控制软件也没有设备句柄，认不出来。"""
-    HOLD = .4         # 按键或鼠标键按住这么久算接管
-    TAPS, SPAN = 3, 1.5  # 或 SPAN 秒内按下 TAPS 次
-    TURN, STEP, GAP = .25, 200, .15  # 或鼠标连续移动 TURN 秒且累计 STEP；停顿超过 GAP 重新算
-    IGNORED = (0x77, 0x79)  # F8、F10 另有用途
-    BUTTONS = (1, 4, 0x10, 0x40, 0x100)  # 各鼠标键按下的标志，松开为其两倍
+    """接手期间留意玩家亲手的键盘和鼠标操作，持续操作才算要接管，碰一两下不算。"""
+    HOLD = .4
+    TAPS, SPAN = 3, 1.5
+    TURN, STEP, GAP = .25, 200, .15
+    IGNORED = ()
 
     def __init__(self):
         self._touched = False
@@ -71,38 +46,25 @@ class PlayerInput:
         self.taps = deque(maxlen=self.TAPS)
         self.moved = 0
         self.move_from = self.move_last = 0.
-        self.window = None
-        self.ready = threading.Event()
 
-    def feed(self, item, now):
-        """处理一条原始输入。"""
-        if not item.header.device:
+    def _on_evdev(self, name, down, now):
+        if name in self.IGNORED:
             return
-        if item.header.type == 1:
-            key = item.data.keyboard
-            if key.key not in self.IGNORED:
-                self._press(('key', key.key), not key.flags & 1, now)
-        elif item.header.type == 0:
-            mouse = item.data.mouse
-            for button in self.BUTTONS:
-                if mouse.buttons & button:
-                    self._press(('mouse', button), True, now)
-                if mouse.buttons & button*2:
-                    self._press(('mouse', button), False, now)
-                    self.clicked |= button == 1
-            distance = abs(mouse.x) + abs(mouse.y)
-            if distance:
-                if now - self.move_last > self.GAP:
-                    self.move_from, self.moved = now, 0
-                self.move_last = now
-                self.moved += distance
-                self._touched |= now - self.move_from >= self.TURN and self.moved >= self.STEP
+        if not linux_overlay_host.is_game_foreground():
+            return
+        if name in _MOUSE_BUTTONS:
+            btn = _MOUSE_BUTTONS[name]
+            self._press(('mouse', btn), down, now)
+            if name == 'lmb' and not down:
+                self.clicked = True
+        elif name in _KEY_CODES:
+            self._press(('key', _KEY_CODES[name]), down, now)
 
     def _press(self, key, down, now):
         if not down:
             began = self.held.pop(key, now)
             self._touched |= now - began >= self.HOLD
-        elif key not in self.held:  # 按住时系统会反复报告按下，只算一次
+        elif key not in self.held:
             self.held[key] = now
             self.taps.append(now)
             self._touched |= len(self.taps) == self.TAPS and now - self.taps[0] <= self.SPAN
@@ -120,52 +82,9 @@ class PlayerInput:
         clicked, self.clicked = self.clicked, False
         return clicked
 
-    def _receive(self, hwnd, message, wparam, lparam):
-        item, size = _Input(), ctypes.c_uint(ctypes.sizeof(_Input))
-        read = ctypes.windll.user32.GetRawInputData
-        read.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
-        if 0 < read(lparam, 0x10000003, ctypes.byref(item), ctypes.byref(size), ctypes.sizeof(_Header)) < 0xffffffff:
-            self.feed(item, time.monotonic())
-        import win32gui
-        return win32gui.DefWindowProc(hwnd, message, wparam, lparam)
-
-    def _listen(self):
-        import win32con
-        import win32gui
-        name = f'ok-sp-player-input-{id(self)}'
-        kind = win32gui.WNDCLASS()
-        kind.lpszClassName = name
-        kind.lpfnWndProc = {0x00FF: self._receive, win32con.WM_DESTROY: lambda *_: win32gui.PostQuitMessage(0) or 0}
-        try:
-            win32gui.RegisterClass(kind)
-            self.window = win32gui.CreateWindowEx(0, name, name, 0, 0, 0, 0, 0, win32con.HWND_MESSAGE, 0, 0, None)
-            devices = (_Device*2)(_Device(1, 2, 0x100, self.window), _Device(1, 6, 0x100, self.window))
-            if not ctypes.windll.user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(_Device)):
-                raise ctypes.WinError()
-            self.working = True
-        finally:
-            self.ready.set()
-        win32gui.PumpMessages()
-        devices = (_Device*2)(_Device(1, 2, 1, None), _Device(1, 6, 1, None))
-        ctypes.windll.user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(_Device))
-        win32gui.UnregisterClass(name, None)
-
-    working = False
-
     def __enter__(self):
-        if sys.platform != 'win32':
-            # Gamescope + libei 隔离输入，无需监听宿主机物理键鼠。
-            self.working = True
-            return self
-        threading.Thread(target=self._listen, name='PlayerInput', daemon=True).start()
-        self.ready.wait(2)
-        if not self.working:  # 听不到玩家操作就不能保证让开，宁可不接手
-            raise RuntimeError('无法监听玩家的键盘鼠标，未接手')
+        linux_input_watch.subscribe(self._on_evdev)
         return self
 
     def __exit__(self, *_):
-        if sys.platform != 'win32':
-            return
-        import win32con
-        import win32gui
-        win32gui.PostMessage(self.window, win32con.WM_CLOSE, 0, 0)
+        linux_input_watch.unsubscribe(self._on_evdev)

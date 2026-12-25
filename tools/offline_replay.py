@@ -309,9 +309,9 @@ class Native:
         return True
 
     def activity_keys(self, keys, seconds, guard, release_when=None):
-        # 复用真实驱动的按键与时长白名单（ChildInputBase.activity_keys）；不在其中的组合按真实驱动一样拒绝。
-        from src.child_session_runtime import ChildInputBase
-        return ChildInputBase.activity_keys(self, tuple(keys), seconds, guard, release_when)
+        # 复用真实驱动的按键与时长白名单（LinuxLiveInput.activity_keys）；不在其中的组合按真实驱动一样拒绝。
+        from src.linux_live import LinuxLiveInput
+        return LinuxLiveInput.activity_keys(self, tuple(keys), seconds, guard, release_when)
 
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):
         self.point = None

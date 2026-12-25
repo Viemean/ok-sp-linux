@@ -829,22 +829,17 @@ class CursorCovered(WindowTemporarilyBlocked):
 
 
 def _cursor_covered(native):
-    # 子会话由自身检查光标处窗口，不在宿主侧读取。
-    if getattr(native, 'is_child_session', False):
-        return False
-    import win32gui
-    pos = win32gui.GetCursorPos()
-    x, y = win32gui.ScreenToClient(native.target, pos)
-    return (0 <= x < native.size[0] and 0 <= y < native.size[1]
-            and win32gui.WindowFromPoint(pos) != native.target)
+    return False
 
 
 def _check_manual_skills(guard=None):
-    import win32api
     from time import monotonic, sleep
+    from src import linux_input_watch, linux_overlay_host
+    if not linux_overlay_host.is_game_foreground():
+        return
     # 实时辅助：玩家碰一下 Q/E 不停手，等松开再继续；按住不放时由 guard 判定为接管。
     end = monotonic() + getattr(guard, '__dict__', {}).get('tap_grace', 0)
-    while any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (69, 81)):
+    while linux_input_watch.any_down(('e', 'q')):
         if monotonic() < end:
             guard()
             sleep(.02)
@@ -854,60 +849,21 @@ def _check_manual_skills(guard=None):
 
 def _controller(native, guard, on_attempt=None):
     # OK 的 _key_controller('left') 表示键盘左方向，左右鼠标复用其鼠标映射。
-    # The child-session adapter performs foreground, cursor and manual-key checks
-    # inside the child session; host Win32 helpers must not be called for it.
     guard()
     native.point = None
     if hasattr(native, '_wait_keys_clear'):
         native._wait_keys_clear(guard)
     else:
         native.clickable()
-    if getattr(native, 'is_child_session', False) or getattr(native, 'uses_driver_guard', False):
-        def child_controller(button):
-            pair = native._key_controller(button)
-            guard()
-            if on_attempt:
-                on_attempt()
-            return pair
-        native.manual_keys_pressed()
-        return child_controller
-    import win32gui
-    _check_manual_skills(guard)
-    def controller(button):
-        if button not in ('left', 'right', 'middle'):
-            if _cursor_covered(native):
-                raise CursorCovered('鼠标所在位置被其他窗口遮挡')
-            pair = native._key_controller(button)
-        else:
-            from pynput import mouse
-            import time
-            pair = mouse.Controller(), native.get_mouse_button(button)
-            for attempt in range(4):
-                pos = win32gui.GetCursorPos()
-                x, y = win32gui.ScreenToClient(native.target, pos)
-                in_client = 0 <= x < native.size[0] and 0 <= y < native.size[1]
-                if in_client:
-                    if win32gui.WindowFromPoint(pos) != native.target:
-                        raise CursorCovered('鼠标所在位置被其他窗口遮挡')
-                    break
-                if attempt < 3 and hasattr(native, 'move'):
-                    cx, cy = native.size[0] // 2, native.size[1] // 2
-                    center = win32gui.ClientToScreen(native.target, (cx, cy))
-                    get_abs = getattr(getattr(native, 'capture', None), 'get_abs_cords', None)
-                    if ((get_abs is None or tuple(get_abs(cx, cy)) == center)
-                            and win32gui.WindowFromPoint(center) == native.target):
-                        native.point = None
-                        native.move(cx, cy)
-                        time.sleep(.2)
-                        guard()
-                        continue
-                raise RuntimeError('鼠标不在游戏客户区，停止战斗任务')
+    def linux_controller(button):
+        pair = native._key_controller(button)
         guard()
         if on_attempt:
             on_attempt()
         return pair
-
-    # 普攻按住期间不再经过上面的按下检查，由 AttackHold 逐帧复查。
+    if hasattr(native, 'manual_keys_pressed'):
+        native.manual_keys_pressed()
+    return linux_controller
     controller.cursor_covered = lambda: _cursor_covered(native)
     return controller
 

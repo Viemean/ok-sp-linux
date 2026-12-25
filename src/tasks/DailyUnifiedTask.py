@@ -39,14 +39,14 @@ class DailyUnifiedTask(BaseSPTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '一键日常'
-        self.description = '从大世界或主菜单开始。历练默认关闭，开启并授权后才消耗精力。按住 F10 停止。'
+        self.description = '从大世界或主菜单开始。历练默认关闭，开启并授权后才消耗精力。按启停热键停止（默认 F9）。'
         self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
                              '地产协助默认关闭；开启后领取完成的协助，让原来的人接着去，再给空着的地产派角色，不花东西。'
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
                              '历练默认关闭；开启后按分类选择直达副本，另行授权才消耗精力。默认最高已解锁难度、单倍 30 精力，'
                              '可选双倍 60。不设固定场数：按实际余额、领取倍率、剩余预算和预留精力逐场决定，'
                              '每场结算核验后才继续。运行开始时显示本轮预计最多消耗。'
-                             '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '窗口失焦、遮挡、手动操作或按启停热键（默认 F9）时停止并松开按键。')
         self.default_config.update({
             '城市地产': True,
             estate_assist.ENABLED: False,
@@ -180,7 +180,7 @@ class DailyUnifiedTask(BaseSPTask):
     def wait_window_ready(self, lease, gateway):
         """弹窗或失焦后只读等待：不切前台、不发送输入。窗口连续 2 秒可用才继续。"""
         from time import monotonic
-        from src.estate_live import window_ready
+        from src.linux_live import window_ready
         from src.daily_flow.window_retry import wait_until_ready
 
         def check():

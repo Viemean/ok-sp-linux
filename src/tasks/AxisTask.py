@@ -55,7 +55,7 @@ class AxisAssist:
         self.instructions = ('先到左侧「打轴」页选一套轴，进入战斗后提示条自动出现，打完自动收起。'
                              '「只提醒」不会替你按键；按错时当前那格变红，漏了一步会打叉，箭头跟到你正在打的位置。'
                              '「程序打」只在有倒计时的战斗里接手。游戏里用「简化模式」，并关掉「进攻辅助」「自动释放大招」'
-                             '「自动释放切人」，免得游戏抢着放。你按切人、技能键或持续操作时它会让开，松手约一秒后接着打。长按 F10 停止。')
+                             '「自动释放切人」，免得游戏抢着放。你按切人、技能键或持续操作时它会让开，松手约一秒后接着打。按启停热键停止（默认 F9）。')
         self.trigger_interval = .08
         self._lock = RLock()
         self._follow = self._play = None   # 这一场的进度；两种打法共用
@@ -79,18 +79,12 @@ class AxisAssist:
 
     # 看画面 ------------------------------------------------------------
     def run(self):
-        from src.tasks.AssistTask import f10_down
         if not self.on_foreground():
             self._hits = 0
             self._listen(False)  # 在别的窗口里打字不算
             return False
         if self.config.get(WHO) == PROGRAM:
             return super().run()
-        if f10_down():
-            self.finish()
-            self.executor.pause()
-            self.info_set('状态', '已按 F10 停止实时辅助')
-            return False
         frame = self.picture()
         if frame is not None:
             self.watch(frame, monotonic())

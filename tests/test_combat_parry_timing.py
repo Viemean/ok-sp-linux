@@ -428,13 +428,13 @@ class DodgeTimingTests(unittest.TestCase):
         self.assertEqual(downs(click_at=20*DT), downs()+1)
 
     def test_brief_skill_key_waits_and_held_key_still_yields(self):
-        import types
         def check(pressed_for, grace):
             now = [0.]
             guard = lambda: None
             guard.tap_grace = grace
-            fake = types.SimpleNamespace(GetAsyncKeyState=lambda k: 0x8000 if now[0] < pressed_for else 0)
-            with patch.dict('sys.modules', win32api=fake), patch('time.monotonic', lambda: now[0]), \
+            with patch('src.linux_overlay_host.is_game_foreground', return_value=True), \
+                    patch('src.linux_input_watch.any_down', side_effect=lambda ks: now[0] < pressed_for), \
+                    patch('time.monotonic', lambda: now[0]), \
                     patch('time.sleep', lambda s: now.__setitem__(0, now[0]+s)):
                 combat._check_manual_skills(guard)
         check(.2, .6)

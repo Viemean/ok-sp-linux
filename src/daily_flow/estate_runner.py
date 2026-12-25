@@ -27,10 +27,9 @@ class EstateCycleResult:
 def estate_error_types() -> tuple[type[BaseException], ...]:
     try:
         import psutil
-        import pywintypes
     except ImportError:
         return (RuntimeError, OSError)
-    return (RuntimeError, OSError, psutil.Error, pywintypes.error)
+    return (RuntimeError, OSError, psutil.Error)
 
 
 def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[], tuple[Any, Any, Any]], *,

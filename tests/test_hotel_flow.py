@@ -155,8 +155,6 @@ class HotelFlowTests(unittest.TestCase):
             patch.object(hotel, 'player_pressing', side_effect=lambda: self.holding(now[0])),
             patch.object(hotel, 'window_away', side_effect=lambda: self.away(now[0])),
             patch.object(hotel, 'sleep', side_effect=task.sleep),
-            patch.object(hotel.log_overlay, 'alert', side_effect=lambda lines, seconds: self.shown.append(
-                (now[0], '，'.join(text for _, text in lines), seconds))),
             patch.object(hotel, 'DoorEyes', autospec=True, side_effect=eyes),
             patch.object(hotel, 'walk_through', autospec=True, side_effect=walk),
             patch.object(hotel, 'walk_to', autospec=True, side_effect=walk_to),
@@ -1225,10 +1223,6 @@ class HotelFlowTests(unittest.TestCase):
                 self.assertEqual(self.told('旅馆房间')[-1], room)
                 self.assertEqual([t for t in self.told() if t in (self.ASK, self.GO_ON)], [self.ASK, self.GO_ON])
                 self.assertEqual(self.told('旅馆走不进门'), ['换了几个地方环视，都没看到门标'])
-                texts = [text for _, text, _ in self.shown]   # 日志小窗默认关着，等的时候在游戏画面上也要一直看得到
-                self.assertEqual((set(texts[:-1]), texts[-1]), ({self.ASK}, self.GO_ON))
-                self.assertLess(self.shown[0][0]-self.walked[-1], 1)
-                self.assertTrue(all(b[0]-a[0] < a[2] for a, b in zip(self.shown, self.shown[1:])))
 
     def test_walking_by_hand_into_a_fight_with_the_frames_of_a_real_run(self):
         """12-25 实机：跨过门口时读到一次 3/12，接着没有房号就开打，方向键又按了五秒才松；打完、选完两张牌才读到两次 3/12。"""
@@ -1308,15 +1302,6 @@ class HotelFlowTests(unittest.TestCase):
         with patch.object(self, 'away', gone(5, 1000)):
             msg, actions = self.by_hand(*[door]*2000)
         self.assertEqual((msg, actions), (NO_DOOR, []))
-
-    def test_no_wait_in_a_child_session_where_any_key_stops_the_run(self):
-        door = scene('door',(2,12),'I')
-        for failed, text in (('寻路', NO_DOOR), ('次数', '几次走过门口仍在原来的房间，已停下。'),
-                             ('下一步', '未确认旅馆下一步，已停止输入。请检查当前界面。')):
-            with self.subTest(failed), patch.object(self, 'child', True):
-                msg, actions = self.by_hand(*[door]*40, failed=failed)
-                self.assertEqual((msg, actions), (text, []))
-                self.assertNotIn(self.ASK, self.told())
 
     def test_pausing_works_while_waiting(self):
         def paused(now):

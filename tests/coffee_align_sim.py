@@ -22,7 +22,7 @@ if __name__ == '__main__':
 
 import numpy as np
 
-from src.child_session_runtime import ChildInputBase
+from src.linux_live import LinuxLiveInput
 from src.daily_flow.modules import activity_nav, coffee_nav
 
 CENTER_X = 831                  # 基准画面正对柜台时杯子横坐标 807–855 的中点
@@ -36,7 +36,7 @@ def driver_accepts(keys, seconds, release_when=None):
 
     WSL 上用子会话驱动 ChildInputBase；前台 LiveInput 规则一致（Windows 上由 test_coffee_nav 对照）。"""
     try:
-        ChildInputBase.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
+        LinuxLiveInput.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
                                      keys, seconds, lambda: None, release_when)
     except RuntimeError as exc:
         if str(exc) != '不支持的操作':

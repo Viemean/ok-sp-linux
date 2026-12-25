@@ -21,7 +21,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.daily_flow.journal import ActionJournal
-from src.child_session_runtime import ChildInputBase
+from src.linux_live import LinuxLiveInput
 
 
 def driver_accepts(keys, seconds, release_when=None):
@@ -29,7 +29,7 @@ def driver_accepts(keys, seconds, release_when=None):
 
     前台 LiveInput 与子会话 ChildInputBase 的规则相同（见 test_training_reward_approach）。"""
     try:
-        ChildInputBase.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
+        LinuxLiveInput.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
                                      keys, seconds, lambda: None, release_when)
     except RuntimeError as exc:
         if str(exc) != '不支持的操作':

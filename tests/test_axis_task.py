@@ -86,10 +86,9 @@ class ReminderTests(Case):
     def test_reminder_never_sends_input(self):
         self.task.on_foreground, self.task.picture = lambda: True, lambda: 'frame'
         self.task.engage = MagicMock()
-        with patch('src.tasks.AssistTask.f10_down', return_value=False):
-            for _ in range(30):
-                self.now += .1
-                self.task.run()
+        for _ in range(30):
+            self.now += .1
+            self.task.run()
         self.task.engage.assert_not_called()
         self.assertEqual(self.task.view().n, 1)
 
@@ -227,14 +226,14 @@ class OverlayTests(unittest.TestCase):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance() or QApplication([])
-        gui = SimpleNamespace(IsWindow=lambda _: True, IsIconic=lambda _: False, IsWindowVisible=lambda _: True,
-                              ClientToScreen=lambda _, point: point, WindowFromPoint=lambda _: 7, GetAncestor=lambda h, _: h)
-        with patch.dict('sys.modules', win32gui=gui):
+        size_box = [(1920, 1080)]
+        with patch('src.linux_overlay_host.game_window_rect', side_effect=lambda _=None: (0, 0, *size_box[0])), \
+                patch('src.linux_overlay_host.is_game_foreground', return_value=True):
             strip = axis_overlay._build_widget(lambda: 7)
             strip.timer.stop()
             for size in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (1920, 1200), (960, 540)):
                 with self.subTest(size=size):
-                    gui.GetClientRect = lambda _: (0, 0, *size)
+                    size_box[0] = size
                     self.assertEqual(strip._place() is not None, size not in ((1920, 1200), (960, 540)))
             strip.deleteLater()
             app.processEvents()

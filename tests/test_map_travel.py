@@ -149,7 +149,6 @@ class TravelAssistTests(unittest.TestCase):
 
     def run_task(self, task, looks):
         with patch.object(self.module, 'player_idle', return_value=0.), \
-                patch.object(self.module, 'f10_down', return_value=False), \
                 patch.object(self.module, 'check_task_runtime'), patch.object(self.module, 'FOLLOW', .01):
             for hit in looks:
                 task._travel.look.side_effect = chain([hit], repeat(None))

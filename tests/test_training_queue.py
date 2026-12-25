@@ -118,7 +118,7 @@ class FakeGame:
         # 每次从菜单重开列表时，这些目标先显示需下翻的列表；用真实 ChildInputBase.training_scroll，滚轮用替身。
         self.scroll_first = set(scroll_first)
         self.list_scrolled = False
-        from src.child_session_runtime import ChildInputBase
+        from src.linux_live import LinuxLiveInput
         game = self
 
         def wheel(point, guard, *, training=False, ticks=1, still_list=None):
@@ -129,7 +129,7 @@ class FakeGame:
             game.moves.append((game.target, 'wheel'))
         driver = SimpleNamespace(_training_scrolled=False, size=(1920, 1080), _scroll_once=wheel)
         self.driver = driver
-        self.training_scroll = lambda point, guard: ChildInputBase.training_scroll(driver, point, guard)
+        self.training_scroll = lambda point, guard: LinuxLiveInput.training_scroll(driver, point, guard)
         self.hook = hook  # hook(game, 动作名)：在输入生效后改画面，模拟冲突读数等
         self.missing_templates = set(missing_templates)
         self.energy = energy

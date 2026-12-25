@@ -1,6 +1,6 @@
 """倒计时下面的打轴提示条：现在该按什么、后面几步是什么。只显示，不发送任何输入。
 
-鼠标可穿透、不抢焦点，写法同日志小窗（log_overlay）。现在这步固定在屏幕正中、最大最亮，下面一行字说怎么按；
+鼠标可穿透、不抢焦点。现在这步固定在屏幕正中、最大最亮，下面一行字说怎么按；
 按对一步，后面的格子往左移一格。连着按的几步（合轴）放在同一个深色框里。自己打和程序打都显示；
 画格子的部分「打轴」页也在用。任何出错都只收起提示条，不影响任务。"""
 import time
@@ -128,7 +128,7 @@ def paint_tile(painter, rect, step, slot, team, *, now=False, faint=1., share=0.
     painter.drawRoundedRect(QRectF(rect.left()+18*u, rect.bottom()-9*u, 64*u, 4*u), 2*u, 2*u)
 
     def text(box, words, size, color='#FFFFFF', bold=False):
-        font = QFont('Microsoft YaHei UI')
+        font = QFont()
         font.setPixelSize(max(7, round(size*u)))
         font.setBold(bold)
         painter.setFont(font)
@@ -214,7 +214,7 @@ def paint_words(painter, words, x, height, color, *, centred=True):
     """格子下面写一句话，x 是正中或左端；返回这句话占到哪里。"""
     from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QFont, QFontMetricsF
-    font = QFont('Microsoft YaHei UI')
+    font = QFont()
     font.setPixelSize(max(9, round(height*.155)))
     font.setBold(True)
     room = QFontMetricsF(font).horizontalAdvance(words)+height*.18
@@ -288,7 +288,7 @@ def paint_words_small(painter, words, rect, height):
     """小格子头顶的小字。"""
     from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QFont
-    font = QFont('Microsoft YaHei UI')
+    font = QFont()
     font.setPixelSize(max(7, round(height*.12)))
     painter.setFont(font)
     painter.setPen(QColor('#C9D2E0'))
@@ -302,11 +302,11 @@ def short(name):
 
 
 def _build_widget(hwnd_of_game):
-    import win32con
-    import win32gui
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QPainter
     from PySide6.QtWidgets import QWidget
+
+    from src import linux_overlay_host
 
     class AxisOverlay(QWidget):
         def __init__(self):
@@ -360,34 +360,22 @@ def _build_widget(hwnd_of_game):
                 self.timer.start(100)
 
         def _put(self, place):
-            if not self.isVisible():
-                self.show()
-            hwnd = int(self.winId())
-            if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):  # 同日志小窗：被一起最小化时重建
-                self.hide()
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-                self.setWindowState(Qt.WindowState.WindowNoState)
-                self.show()
-                self.rect_now = None
-            if place != self.rect_now or win32gui.GetWindowRect(hwnd) != place:
-                x, y, r, b = place
-                win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, x, y, r-x, b-y,
-                                      win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER)
+            if place != self.rect_now or not self.isVisible():
+                linux_overlay_host.place_overlay(self, place)
                 self.rect_now = place
 
         def _place(self):
-            """屏幕物理像素位置：首领血条和倒计时下面，现在这步在正中。游戏没开、最小化或被别的窗口盖住时不显示。"""
+            """首领血条和倒计时下面，现在这步在正中。游戏没开或不在前台时不显示。"""
             game = hwnd_of_game()
-            if not game or not win32gui.IsWindow(game) or win32gui.IsIconic(game) or not win32gui.IsWindowVisible(game):
+            rect = linux_overlay_host.game_window_rect(game)
+            if rect is None or not linux_overlay_host.is_game_foreground():
                 return None
-            _, _, w, h = win32gui.GetClientRect(game)
+            x, y, w, h = rect
             if not supported_size((w, h)):
                 return None
-            x, y = win32gui.ClientToScreen(game, (0, 0))
             wide, high = round(w*.44), round(w*.0625)
             left, top = x+w//2-round((HERE+BIG/2)*high), y+round(h*.199)
-            spot = win32gui.GetAncestor(win32gui.WindowFromPoint((left+wide//2, top+high//2)), win32con.GA_ROOT)
-            return (left, top, left+wide, top+high) if spot == game else None
+            return (left, top, left+wide, top+high)
 
         def paintEvent(self, _event):
             if self.seen is not None:

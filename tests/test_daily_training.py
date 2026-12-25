@@ -72,7 +72,7 @@ class DailyTrainingTests(TestCase):
 
     def test_offscreen_description_and_estimate_follow_saved_config(self):
         """不开界面：读取任务说明、选项说明和运行前写入的预计消耗，核对数字与实际策略同源。"""
-        self.assertIn('F10', self.task.description)
+        self.assertIn('F9', self.task.description)
         instructions = getattr(self.task, 'instructions', None) or ''
         self.assertIn('不设固定场数', instructions)
         self.assertNotIn('三场', self.task.description + instructions)

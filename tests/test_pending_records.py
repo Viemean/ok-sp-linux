@@ -2094,14 +2094,9 @@ class BlockedRecordTests(Fixture):
 # kept：本次提交后结果不明、记录刚保留；只提示去哪里找，不引导归档。
 # 空：与待核验记录无关，或是运行中的内部保护（没有记录能对应），不弹提示。
 RAISE_SITES = [
-    ('src/child_session_runtime.py', '上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。', 'blocked'),
-    ('src/estate_live.py', '上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。', 'blocked'),
-    ('src/child_session_runtime.py', '上一笔提交尚未核验，未点击。', ''),
+    ('src/linux_live.py', '上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。', 'blocked'),
     ('src/daily_flow/actions.py', '上一笔提交尚未核验，禁止新的输入。', ''),
     ('src/daily_flow/actions.py', '非法待核验续步', ''),
-    ('src/estate_local.py', '上一笔结果不明，禁止重复提交。', ''),
-    ('src/game_start.py', '无法核验白银之城官方启动器的签名，未启动。请从官方入口打开游戏后重试。', ''),
-    ('src/game_start.py', '未找到可核验的官方启动入口。请先从官方启动器进入游戏一次，助手会连接现有窗口。', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖结果不明，保留待核验记录，不重试', 'kept'),
     ('src/daily_flow/modules/riding_reward.py', '骑术领奖记录缺失，未提交', ''),

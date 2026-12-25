@@ -8,25 +8,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from src.config import GAME_CLASS, GAME_EXE, GAME_TITLE_RE, build_config, config_from_env, game_window
+from src.config import GAME_CLASS, GAME_EXE, GAME_TITLE_RE, build_config, config_from_env
 from src.vision import recognized_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class CoreTests(unittest.TestCase):
-    def test_connect_only_to_unique_client_and_keep_title(self):
-        game = (12, 'SilverPalace  ', GAME_EXE, GAME_EXE)
-        other = [(1, 'SilverPalace  ', 'Launcher.exe', 'Launcher.exe'),
-                 (2, 'SilverPalace', GAME_EXE, GAME_EXE),
-                 (3, 'SilverPalace Helper', GAME_EXE, GAME_EXE)]
-        def window_class(hwnd):
-            return 'Launcher' if hwnd == 2 else GAME_CLASS
-        self.assertEqual(game_window(other + [game], window_class), game)
-        for windows in ([], other, [game, (13, *game[1:])]):
-            with self.assertRaises(RuntimeError):
-                game_window(windows, window_class)
-
     def test_target_required(self):
         for invalid in ('', 'game', '.exe', 'C:\\game.exe', 'foo/game.exe', '*.exe', 'a?.exe', 'a"b.exe'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -56,7 +44,6 @@ class CoreTests(unittest.TestCase):
             ['src.tasks.StreetHuntTask', 'StreetHuntTask'],
             ['src.tasks.GachaTask', 'GachaTask']])
         self.assertEqual(build_config('test.exe', diagnostics=True)['onetime_tasks'], [
-            ['src.tasks.ConnectionCheckTask', 'ConnectionCheckTask'],
             ['src.tasks.PreviewTask', 'PreviewTask'], ['src.tasks.ScreenReadTask', 'ScreenReadTask'],
                           ['src.tasks.DailyReadTask', 'DailyReadTask'],
                           ['src.tasks.DailyRoundTask', 'DailyRoundTask'],

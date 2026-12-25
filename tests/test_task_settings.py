@@ -132,7 +132,7 @@ class LayoutTests(unittest.TestCase):
             task = make(name)
             texts[name] = task
             self.assertLessEqual(len(task.description), 50, task.description)
-            self.assertIn('F10', task.description)
+            self.assertIn('F9', task.description)
             self.assertNotIn('\n', task.description)
             self.assertTrue(getattr(task, 'instructions', None))
             shown = {k: v for k, v in task.config_description.items() if k in task.default_config}

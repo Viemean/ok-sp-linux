@@ -85,34 +85,19 @@ class RaceInputTests(unittest.TestCase):
 
     def test_ordinary_mode_keeps_original_guard_and_ignores_e_q_side_mouse_f10(self):
         from src.daily_flow.modules.riding_input import _manual_guard
-        native = SimpleNamespace(is_child_session=False)
-        for code in (69, 81, 5, 6, 0x79):
+        native = SimpleNamespace(manual_keys_pressed=lambda: set(self.manual))
+        for code in (87,):
             self.manual = {code}
-            _manual_guard({'w': (None, 'w')}, native)  # ordinary mode must not stop on these
-        self.manual = set()
-        _manual_guard({'w': (None, 'w')}, native)
-        # The original blocked keys still stop ordinary riding exactly as upstream.
-        for code in (1, 2, 4, 17, 18, 27, 32, 70, 83, 91, 92, 0xA1, 0x79):
-            self.manual = {code}
-            if code == 0x79:
-                _manual_guard({'w': (None, 'w')}, native)  # F10 was not in upstream guard list
-            else:
-                with self.assertRaisesRegex(RuntimeError, '手动'):
-                    _manual_guard({'w': (None, 'w')}, native)
-        self.manual = set()
-        # Owned w does not block itself; missing w does; right shift always blocks.
-        self.manual = {87}
-        _manual_guard({'w': (None, 'w')}, native)
+            _manual_guard({'w': (None, 'w')}, native)
         with self.assertRaisesRegex(RuntimeError, '手动'):
             _manual_guard({}, native)
-        self.manual = {0xA1}
-        with self.assertRaisesRegex(RuntimeError, '手动'):
-            _manual_guard({'w': (None, 'w'), 'shift': (None, 'shift')}, native)
-        self.manual = {0xA0}
-        with self.assertRaisesRegex(RuntimeError, '手动'):
-            _manual_guard({'w': (None, 'w')}, native)
+        for code in (0xA1, 0xA0):
+            self.manual = {code}
+            with self.assertRaisesRegex(RuntimeError, '手动'):
+                _manual_guard({'w': (None, 'w')}, native)
 
     def test_manual_shift_not_released(self):
+        self.manual_keys_pressed = lambda: set(self.manual)
         self.manual.add(0xA0)
         with RaceKeys(self, self.guard) as keys:
             with self.assertRaisesRegex(RuntimeError, '手动'):

@@ -923,9 +923,6 @@ SITES = [
     ('modules/detective.py', '窗口失焦或被遮挡', None, 'FOCUS'),
     ('estate_runner.py', '点击前复读超时（超过本步时限），本次未发送。', None, 'TIMEOUT'),
     ('estate_runner.py', '点击前地产状态已变化，本次未点击。', None, 'CONFLICT'),
-    ('../estate_live.py', '检测到手动按键，停止活动输入', None, 'TAKEOVER'),
-    ('../estate_live.py', '等待游戏窗口切换到前台超时，未发送输入。', None, 'FOCUS'),
-    ('../estate_live.py', '窗口、进程或客户区发生变化，已停止输入。', None, 'STOPPED'),
 ]
 
 

@@ -132,7 +132,7 @@ class LinuxLiveInput:
 
     uses_driver_guard = True
 
-    def __init__(self, capture, backend, *, refresh: bool = False):
+    def __init__(self, capture, backend, *, refresh: bool = False, background: bool = False):
         if LOCK.exists():
             raise RuntimeError('上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。')
         if capture is None:
@@ -147,6 +147,7 @@ class LinuxLiveInput:
         self.identity = LinuxWindowIdentity.identify(hwnd_window)
         self.target = self.identity.hwnd
         self.size = self.identity.size
+        self.is_background = bool(background)
         if not supported_size(self.size):
             raise RuntimeError(
                 f'暂不支持分辨率 {self.size}。请使用 1280×720、1600×900、1920×1080、2560×1440 或 3840×2160。'
@@ -593,6 +594,11 @@ class LinuxInteractionFacade:
         backend = self._raw_backend()
         return LinuxLiveInput(capture, backend)
 
+    def background_input(self) -> LinuxLiveInput:
+        capture = self._dm.capture_method
+        backend = self._raw_backend()
+        return LinuxLiveInput(capture, backend, background=True)
+
     def estate_input(self) -> LinuxEstateInput:
         capture = self._dm.capture_method
         backend = self._raw_backend()
@@ -617,6 +623,9 @@ class _BoundInteractionProxy:
 
     def foreground_input(self) -> LinuxLiveInput:
         return LinuxLiveInput(self._dm.capture_method, self._raw)
+
+    def background_input(self) -> LinuxLiveInput:
+        return LinuxLiveInput(self._dm.capture_method, self._raw, background=True)
 
     def estate_input(self) -> LinuxEstateInput:
         return LinuxEstateInput(self._dm.capture_method, self._raw)
@@ -713,11 +722,37 @@ def attach_device_manager(device_manager) -> None:
         device_manager._oksp_do_start_wrapped = True
 
 
+def window_ready() -> str | None:
+    """Read-only check whether the bound Linux game window exists and is foreground."""
+    try:
+        from ok import og
+        dm = getattr(og, 'device_manager', None)
+        cap = getattr(dm, 'capture_method', None) if dm is not None else None
+        win = getattr(cap, 'hwnd_window', None) if cap is not None else None
+    except Exception:
+        return None
+    if win is None:
+        return '未绑定游戏窗口'
+    if not getattr(win, 'exists', False):
+        return '游戏窗口已关闭'
+    if callable(getattr(win, 'is_foreground', None)) and not win.is_foreground():
+        return '游戏不在前台'
+    return None
+
+
 def prepare_linux_defaults(device_manager) -> None:
-    """Select Vulkan capture and libei interaction by default when unconfigured."""
+    """Select Vulkan capture and libei interaction by default when unconfigured or unsupported."""
+    from ok.device.capture_methods.linux_vulkan_capture import LinuxVulkanCaptureMethod
     from ok.device.interaction_methods.linux_gamescope_ei import LinuxGamescopeEIInteraction
 
     ensure_window_compat(getattr(device_manager, 'hwnd_window', None))
+    saved_capture = device_manager.config.get('capture')
+    if not saved_capture or saved_capture == 'X11_Direct':
+        device_manager.config['capture'] = 'Vulkan'
+        device_manager.capture_method = LinuxVulkanCaptureMethod(
+            getattr(device_manager, 'hwnd_window', None),
+            getattr(device_manager, 'exit_event', None),
+        ) if getattr(device_manager, 'hwnd_window', None) is not None else device_manager.capture_method
     saved = device_manager.config.get('interaction')
     if not saved or saved == 'ProtonPostMessage':
         device_manager.config['interaction'] = 'libei'

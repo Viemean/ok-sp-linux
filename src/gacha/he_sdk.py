@@ -355,26 +355,7 @@ def _dpapi_unprotect_wine(data: bytes, extra_prefixes: tuple[str, ...] = ()) -> 
 
 
 def _dpapi_unprotect(data: bytes, extra_prefixes: tuple[str, ...] = ()) -> bytes:
-    if sys.platform != 'win32':
-        return _dpapi_unprotect_wine(data, extra_prefixes)
-    import ctypes
-    from ctypes import wintypes
-
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_uint8))]
-
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    buf = ctypes.create_string_buffer(data, len(data))
-    in_blob = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)))
-    out_blob = DATA_BLOB()
-    ok = crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
-    if not ok:
-        raise OSError('CryptUnprotectData failed')
-    try:
-        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
-    finally:
-        kernel32.LocalFree(out_blob.pbData)
+    return _dpapi_unprotect_wine(data, extra_prefixes)
 
 
 def find_device_udid(extra_prefixes: tuple[str, ...] = ()) -> tuple[str | None, str]:
@@ -383,28 +364,13 @@ def find_device_udid(extra_prefixes: tuple[str, ...] = ()) -> tuple[str | None, 
     if env_udid:
         prefix = extra_prefixes[0] if extra_prefixes else ''
         return env_udid.strip(), prefix
-    if sys.platform != 'win32':
-        for pfx in _iter_wine_prefixes(extra_prefixes):
-            for reg_name in ('system.reg', 'user.reg'):
-                reg_path = os.path.join(pfx, reg_name)
-                for path in _LAUNCHER_REG_PATHS:
-                    v = _read_wine_reg_value(reg_path, path, 'DeviceUDID')
-                    if v:
-                        return v, pfx
-        return None, ''
-    import winreg
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        for path in _LAUNCHER_REG_PATHS:
-            try:
-                key = winreg.OpenKey(hive, path)
-                try:
-                    value, _ = winreg.QueryValueEx(key, 'DeviceUDID')
-                    if value:
-                        return str(value), ''
-                finally:
-                    key.Close()
-            except OSError:
-                continue
+    for pfx in _iter_wine_prefixes(extra_prefixes):
+        for reg_name in ('system.reg', 'user.reg'):
+            reg_path = os.path.join(pfx, reg_name)
+            for path in _LAUNCHER_REG_PATHS:
+                v = _read_wine_reg_value(reg_path, path, 'DeviceUDID')
+                if v:
+                    return v, pfx
     return None, ''
 
 
@@ -779,16 +745,15 @@ def load_session(game_root: str | None = None, *, cache_path: Path | None = None
         except SessionError as exc:
             last_error = exc
 
-    if sys.platform != 'win32':
-        for root in _find_game_roots_linux(proc_extra):
-            if root in proc_roots:
-                continue
-            try:
-                session = _load_from_root(root, proc_extra)
-                _save_path_cache(cache_file, session.game_root, session.wine_prefix)
-                return session
-            except SessionError as exc:
-                last_error = exc
+    for root in _find_game_roots_linux(proc_extra):
+        if root in proc_roots:
+            continue
+        try:
+            session = _load_from_root(root, proc_extra)
+            _save_path_cache(cache_file, session.game_root, session.wine_prefix)
+            return session
+        except SessionError as exc:
+            last_error = exc
 
     raise last_error or SessionError(OPEN_GAME_MESSAGE)
 

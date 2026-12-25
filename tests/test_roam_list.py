@@ -221,8 +221,7 @@ class PagingRuleTests(unittest.TestCase):
     def test_switch_is_off_and_no_native_input_accepts_the_scroll_actions(self):
         self.assertIs(paging.SCROLL_ENABLED, False)
         root = Path(__file__).resolve().parents[1] / 'src'
-        for name in ('estate_live.py', 'child_session_runtime.py'):
-            self.assertNotIn('roam_scroll', (root / name).read_text(encoding='utf8'))
+        self.assertNotIn('roam_scroll', (root / 'linux_live.py').read_text(encoding='utf8'))
 
     def test_movement_needs_overlap_and_new_rows(self):
         for before, after, expected in (

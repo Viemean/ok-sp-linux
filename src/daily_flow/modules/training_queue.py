@@ -20,7 +20,7 @@ RESULT = '历练队列结果'
 PROGRESS = '历练队列进度'
 MAX_ITEMS = 8
 MAX_ROUNDS = 8  # 与「连续挑战上限」相同
-SCROLLED = '腐化实验'  # 需下翻列表；输入驱动每次运行只允许下翻一次（estate_live / child_session）
+SCROLLED = '腐化实验'  # 需下翻列表；输入驱动每次运行只允许下翻一次
 
 
 def label(group, target, rounds):

@@ -7,21 +7,10 @@ from src.config import GAME_CLASS, GAME_EXE, build_config, config_from_env
 
 # [LINUX-PORT-CRITICAL] Pure Linux entry on ok-script-linux (Gamescope + Vulkan + libei)
 def create_app(config):
-    if sys.platform == 'win32':
-        from pyappify import is_package_install
-        if (not is_package_install() and not Path('.git').exists()
-                and not os.getenv('PYAPPIFY_VERSION') and not os.getenv('PYAPPIFY_APP_VERSION')):
-            os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
-        from src.windows import configure
-        from ok import OK, ConfigOption
-        from ok.util.GlobalConfig import basic_options, CREATE_DESKTOP_SHORTCUT, CREATE_START_MENU_SHORTCUT
-        from ok.ui.qt.common.config import cfg, Language
-        configure(config)
-    else:
-        os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
-        from ok import OK, ConfigOption
-        from ok.util.GlobalConfig import basic_options
-        from ok.ui.qt.common.config import cfg, Language
+    os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
+    from ok import OK, ConfigOption
+    from ok.util.GlobalConfig import basic_options
+    from ok.ui.qt.common.config import cfg, Language
 
     from src.task_settings import install as install_task_settings
     install_task_settings()
@@ -30,13 +19,8 @@ def create_app(config):
     from src.ocr_button import install as install_ocr_button
     install_ocr_button()
     config['global_configs'] = [ConfigOption(
-        '高级', default={'红藤重新识别次数': 3, '红藤重试次数': 3, '红藤重试间隔（秒）': 2, '日志小窗': False,
-                       '分辨率不对时自动改': True, 'F10 快捷开关常驻战斗': False},
-        config_description={
-            '分辨率不对时自动改': '点开始时不是 16:9 就改成标准尺寸。关掉后只说明，不动窗口。',
-            'F10 快捷开关常驻战斗': '默认关闭。开启后无前台任务时按 F10 一键开关常驻自动战斗。',
-        },
-        description='日志小窗：任务进度实时显示在游戏左侧，鼠标可穿透，也可按 F8 开关；开着时长按 F10 开启或结束任务。重新识别只读取新画面。补点限于红藤挑战入口和选牌。出牌、弃牌和领奖不重复提交。',
+        '高级', default={'红藤重新识别次数': 3, '红藤重试次数': 3, '红藤重试间隔（秒）': 2},
+        description='重新识别只读取新画面。补点限于红藤挑战入口和选牌。出牌、弃牌和领奖不重复提交。',
         config_type={'红藤重试次数': {'min': 1, 'max': 5},
                      '红藤重新识别次数': {'min': 1, 'max': 5},
                      '红藤重试间隔（秒）': {'min': 1, 'max': 5}},
@@ -45,33 +29,18 @@ def create_app(config):
         cfg.set_language(Language.CHINESE_SIMPLIFIED)
     first = not Path(config['config_folder'], basic_options.name + '.json').exists()
     app = OK(config)
-    if sys.platform == 'win32':
-        if config.get('oksp_start_from_ui') and app.should_init_task_manager_headless():
-            # 无界面模式不会触发 Preview.on_show_main_window。
-            from src.windows import install_game_start
-            install_game_start(app.headless_app)
-    else:
-        from src.linux_live import prepare_linux_defaults
-        prepare_linux_defaults(app.device_manager)
-    # 尺寸不对时改不改由「分辨率不对时自动改」决定，受支持的尺寸从不改动，框架的这个开关不再起作用，不显示。
-    app.global_config.config_options[basic_options.name].config_type['Auto Resize Game Window'] = {'hidden': True}
+    from src.linux_live import prepare_linux_defaults
+    prepare_linux_defaults(app.device_manager)
+    basic_cfg_opt = app.global_config.config_options[basic_options.name]
+    basic_cfg_opt.config_type['Auto Resize Game Window'] = {'hidden': True}
     if first:
         options = app.global_config.get_config(basic_options)
-        options['Start/Stop'] = 'None'
         options['Auto Resize Game Window'] = False
-        if sys.platform == 'win32':
-            options[CREATE_DESKTOP_SHORTCUT] = False
-            options[CREATE_START_MENU_SHORTCUT] = False
-    if config.get('child_session') and app.task_executor is not None:  # 安装路径不支持时 OK 不建执行器
-        from src.child_session_runtime import activate_initial_capture, prepare_child_app, prepare_device_manager
-        prepare_child_app(app)
-        prepare_device_manager(app.device_manager)
-        activate_initial_capture(app.device_manager)
     return app
 
 
 def register_tasks(config, *, combat=False, activities=False):
-    """普通入口的八项任务由 build_config 按首屏顺序给出；这里只为 --combat、--activities 收窄。诊断入口不改。"""
+    """普通入口的任务由 build_config 按首屏顺序给出；这里只为 --combat、--activities 收窄。诊断入口不改。"""
     tasks = config['onetime_tasks']
     if not any(item[1] == 'DailyUnifiedTask' for item in tasks):
         return
@@ -94,7 +63,7 @@ ESTATE = ('GameEstateTask', 'AutoEstateTask', '自动地产收益领取', '自�
 
 
 def resolve_task_args(argv, *, combat=False, activities=False):
-    """保留专项和旧任务映射，普通桌面编号 1 留给启动任务，防止旧计划任务因列表变化而启动另一项。"""
+    """保留专项和旧任务映射，防止旧计划任务因列表变化而启动另一项。"""
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('-t', '--task')
@@ -116,35 +85,6 @@ def resolve_task_args(argv, *, combat=False, activities=False):
     return True
 
 
-def ensure_task_admin(task_args):
-    """保留命令行任务的等待语义和退出码。"""
-    import ctypes
-    import subprocess
-
-    if ctypes.windll.shell32.IsUserAnAdmin():
-        return
-    import win32event
-    import win32process
-    from win32com.shell import shell, shellcon
-
-    script = Path(__file__).resolve()
-    result = shell.ShellExecuteEx(
-        fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,
-        lpVerb='runas',
-        lpFile=sys.executable,
-        lpParameters=subprocess.list2cmdline([str(script), *task_args]),
-        lpDirectory=str(script.parent),
-        nShow=1,
-    )
-    assert 'hProcess' in result
-    process = result['hProcess']
-    try:
-        win32event.WaitForSingleObject(process, win32event.INFINITE)
-        raise SystemExit(win32process.GetExitCodeProcess(process))
-    finally:
-        process.Close()
-
-
 def _consume_flag(argv, flag):
     """移除本项目参数的全部出现，避免泄漏给 OK/Qt 运行时；返回是否出现。"""
     found = False
@@ -157,56 +97,18 @@ def _consume_flag(argv, flag):
 def main():
     os.chdir(Path(__file__).resolve().parent)
     argv = sys.argv
-    task_args = argv[1:]  # 提权后的进程重新解析原始参数
-    # 仅消费本项目的开关；-h/--headless 属于框架参数，保留给后续运行时。
-    child_session = _consume_flag(argv, '--child-session')
-    no_child_session = _consume_flag(argv, '--no-child-session')
     tools = _consume_flag(argv, '--tools')
     combat = _consume_flag(argv, '--combat')
     activities = _consume_flag(argv, '--activities')
-    if child_session and no_child_session:
-        raise RuntimeError('--child-session 与 --no-child-session 不能同时使用')
-    if child_session:
-        if tools or os.getenv('OK_SP_GAME_EXE', '').strip():
-            raise RuntimeError('--child-session 不能与只读诊断入口同时使用')
-        if '-h' in argv or '--headless' in argv:
-            raise RuntimeError('--child-session 需要图形界面来显示 Child Session 页并启动子会话 agent')
-    if sys.platform == 'win32':
-        import pyappify
-        if pyappify.is_package_install():
-            pyappify.install_portable_launcher()
-        from src.windows import choose, game_config
-        if tools:
-            config = choose(tools=True)
-        elif os.getenv('OK_SP_GAME_EXE', '').strip():
-            config = config_from_env()
-        else:
-            task = resolve_task_args(argv, combat=combat, activities=activities)
-            if task and not child_session:
-                ensure_task_admin(task_args)
-            if child_session:
-                from src.windows import connect_child_session
-                config = connect_child_session()
-            else:
-                config = game_config()
-            if config:
-                register_tasks(config, combat=combat, activities=activities)
-                if not child_session:
-                    # 专项入口保留原有编号，普通桌面的第一项只启动并登录。
-                    tasks = config['onetime_tasks']
-                    tasks.insert(len(tasks) if combat or activities else 0, ['src.tasks.LauncherTask', 'LauncherTask'])
-        if config:
-            create_app(config).start()
+    if tools:
+        config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace', diagnostics=True)
+    elif os.getenv('OK_SP_GAME_EXE', '').strip():
+        config = config_from_env()
     else:
-        if tools:
-            config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace', diagnostics=True)
-        elif os.getenv('OK_SP_GAME_EXE', '').strip():
-            config = config_from_env()
-        else:
-            resolve_task_args(argv, combat=combat, activities=activities)
-            config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace')
-            register_tasks(config, combat=combat, activities=activities)
-        create_app(config).start()
+        resolve_task_args(argv, combat=combat, activities=activities)
+        config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace')
+        register_tasks(config, combat=combat, activities=activities)
+    create_app(config).start()
 
 
 if __name__ == '__main__':
@@ -216,10 +118,5 @@ if __name__ == '__main__':
         import traceback
         Path('logs').mkdir(exist_ok=True)
         Path('logs/startup.log').write_text(traceback.format_exc(), encoding='utf-8')
-        if sys.platform == 'win32':
-            if '-h' not in sys.argv and '--headless' not in sys.argv:
-                import ctypes
-                ctypes.windll.user32.MessageBoxW(0, f'{exc}\n详情见 logs/startup.log', 'ok-sp 启动失败', 16)
-        else:
-            print(f'ok-sp 启动失败: {exc}\n详情见 logs/startup.log', file=sys.stderr)
+        print(f'ok-sp 启动失败: {exc}\n详情见 logs/startup.log', file=sys.stderr)
         raise

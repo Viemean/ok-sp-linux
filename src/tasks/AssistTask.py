@@ -1,13 +1,12 @@
 """实时辅助：开着就一直看画面，出现战斗、剧情或地图上点开的地点才动手，结束后继续等。
 
-玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；F10 停止全部实时辅助。"""
-import sys
+玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；按启停热键停止（默认 F9）。"""
 from time import monotonic
 
 from ok import TriggerTask
 from ok.ui.qt.kit import icon
 
-from src import task_settings
+from src import linux_overlay_host, task_settings
 from src.daily_flow.actions import LeaseBusy, acquire_window_lease, check_task_runtime
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import combat, map_travel, qte, story
@@ -29,13 +28,6 @@ YIELD = ('手动', '按键或鼠标', '光标', '鼠标不在', '窗口失焦', 
          '总超时', '活动已暂停')
 
 
-def f10_down():
-    if sys.platform != 'win32':
-        return False
-    import win32api
-    return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
-
-
 class Assist(TriggerTask):
     """各项共用的等待、接手和让开。子类给出 seen(frame) 和 engage(native, lease)。"""
     live_assist = True  # 小窗快捷键据此认出实时辅助；只在后台取帧的常驻任务没有这个标记
@@ -47,10 +39,7 @@ class Assist(TriggerTask):
 
     def on_foreground(self):
         window = getattr(self.executor.method, 'hwnd_window', None)  # 刷新失败会撤掉截图方式
-        if sys.platform != 'win32':
-            return bool(window and callable(getattr(window, 'is_foreground', None)) and window.is_foreground())
-        import win32gui
-        return bool(window and window.hwnd) and win32gui.GetForegroundWindow() == window.hwnd
+        return linux_overlay_host.is_game_foreground(window)
 
     def wants_background(self):
         return False
@@ -58,10 +47,8 @@ class Assist(TriggerTask):
     def can_run_window(self):
         if not self.wants_background():
             return self.on_foreground()
-        import win32gui
         window = getattr(self.executor.method, 'hwnd_window', None)
-        hwnd = getattr(window, 'hwnd', 0)
-        return bool(hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd))
+        return bool(window and getattr(window, 'exists', False))
 
     def acquire_input(self):
         if self.wants_background():
@@ -74,11 +61,6 @@ class Assist(TriggerTask):
         if frame is None:
             return None
         if unsupported_reason(frame.shape[:2][::-1]):
-            if sys.platform != 'win32':
-                return None
-            from src.windows import fix_live_size
-            self._bound = False  # 窗口尺寸变了，接手前重新核对
-            fix_live_size()
             return None
         frame = normalize_frame(frame)
         self.executor.feature_set.check_size(frame)
@@ -87,11 +69,6 @@ class Assist(TriggerTask):
     def run(self):
         if not self.can_run_window():
             self._hits = 0
-            return False
-        if f10_down():  # 等待时按下也一直停着，直到用户重新开始
-            self._hits = 0
-            self.executor.pause()
-            self.info_set('状态', '已按 F10 停止实时辅助')
             return False
         frame = self.picture()
         if frame is not None and qte.unfinished(frame):  # 没按完的 QTE 留给玩家，消失前不接手
@@ -123,11 +100,8 @@ class Assist(TriggerTask):
                             monitors.remove(native)
         except RuntimeError as error:
             self._bound = False
-            if f10_down():
-                self.executor.pause()
-                self.info_set('状态', '已按 F10 停止实时辅助')
-            elif (isinstance(error, (LeaseBusy, WindowTemporarilyBlocked, RetryExhausted))
-                  or any(w in str(error) for w in YIELD)):
+            if (isinstance(error, (LeaseBusy, WindowTemporarilyBlocked, RetryExhausted))
+                    or any(w in str(error) for w in YIELD)):
                 self.info_set('状态', f'先让开：{error}')
             elif not self.wait_for_player(error):
                 raise  # 框架会关掉这一项的开关并报告
@@ -160,7 +134,7 @@ class CombatAssist(FightAssist, CombatTask):
         self.name = '自动战斗（常驻）'
         self.description = '开着时，看到战斗就自动打，打完继续等。你持续操作（按住、连按或转视角）就让开，误碰一两下不停；松手约一秒后接着打。'
         self.instructions = ('副本、剧情和街头揭发后的战斗都认；观察路人和按「揭发」仍由你来。'
-                             '边打边看有没有开简化模式，没开会提醒，不停手。长按 F10 停止。'
+                             '边打边看有没有开简化模式，没开会提醒，不停手。按启停热键停止（默认 F9）。'
                              '开启「优先后台输入（PostMessage，实验）」后可在游戏失焦时后台出招。')
         self.default_config[BG_INPUT] = False
         self.trigger_interval = .3
@@ -281,7 +255,7 @@ class TravelAssist(Assist, BaseSPTask):
         self.description = ('在地图上点一下传送点，自动点「快速移动」。点任务点等不能直接传送的地点时，'
                             '自动点「前往」并确认，传到最近的思维图钉。')
         self.instructions = ('「前往」会按游戏规则把追踪目标换成这个地点。只想看地点说明时请先关掉这一项。'
-                             '同一个地点只处理一次，取消后不会再点。长按 F10 停止。')
+                             '同一个地点只处理一次，取消后不会再点。按启停热键停止（默认 F9）。')
         self.trigger_interval = .02
         self._travel, self._target = map_travel.Travel(), None
 

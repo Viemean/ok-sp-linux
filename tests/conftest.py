@@ -3,8 +3,6 @@
 - Skips slow upstream vine pixel-matching and exhaustive combat suites by
   default unless OK_SP_SLOW_TESTS=1 is set or the user explicitly passes those
   paths.
-- Skips Windows-only tests (child_session, win32/hwnd/UIA, Windows CLI routing,
-  update_notice) on non-Windows platforms.
 - Caches PixelFeatures.find_feature results by ROI/template digest to speed up
   the synthetic vine suites when explicitly run.
 """
@@ -31,18 +29,6 @@ SLOW_EXHAUSTIVE_TESTS = frozenset({
     'test_combat_page.py',
 })
 
-WINDOWS_CHILD_PREFIX = 'test_child_'
-WINDOWS_ONLY_FILES = frozenset({
-    'child_agent_e2e.py',
-    'test_daily_scopes.py',
-    'test_launcher_start.py',
-    'test_main_cli_routing.py',
-    'test_native_resize_contract.py',
-    'test_start_queue.py',
-    'test_update_notice.py',
-    'test_wrong_ratio.py',
-})
-
 _CACHE_LIMIT = 8192
 _MATCH_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
 _MAT_SIGS: dict[int, bytes] = {}
@@ -62,8 +48,6 @@ def pytest_ignore_collect(collection_path, config):
     explicit = _explicit_targets(config)
     if name in explicit:
         return False
-    if sys.platform != 'win32' and (name.startswith(WINDOWS_CHILD_PREFIX) or name in WINDOWS_ONLY_FILES):
-        return True
     if os.getenv('OK_SP_SLOW_TESTS') != '1' and (name in SLOW_VINE_TESTS or name in SLOW_EXHAUSTIVE_TESTS):
         return True
     return False

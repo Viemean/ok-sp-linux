@@ -106,29 +106,24 @@ class RewardApproachTrajectoryTest(unittest.TestCase):
                 self.assertReached(r)
 
     def test_driver_contract_matches_both_input_drivers(self):
-        from src.child_session_runtime import ChildInputBase
+        from types import SimpleNamespace
+        from src.linux_live import LinuxLiveInput
         for keys, seconds in ((('a',), .12), (('d',), .12), (('w',), .12), (('f',), .06)):
             self.assertTrue(sim.driver_accepts(keys, seconds), (keys, seconds))
         for keys, seconds in ((('a',), .06), (('d',), .06), (('f',), .12), (('d',), .24)):
             self.assertFalse(sim.driver_accepts(keys, seconds), (keys, seconds))
-        try:
-            from src.estate_live import LiveInput
-        except ModuleNotFoundError:
-            return  # 前台驱动依赖 Win32，仅在 Windows 上核对两份规则一致
-        # activity_keys 通过类直接调用 LiveInput._guarded_activity_keys，只替换该发送入口，
-        # 保留 activity_keys 自身的参数核对。
-        fake = object()
-        with patch.object(LiveInput, '_guarded_activity_keys', return_value=None) as send:
-            for keys in (('a',), ('d',), ('w',), ('f',), ('space',), ('w', 'a')):
-                for seconds in (.06, .07, .12, .24, .95):
-                    try:
-                        LiveInput.activity_keys(fake, keys, seconds, lambda: None)
-                        live = True
-                    except RuntimeError as exc:
-                        self.assertEqual(str(exc), '不支持的操作')
-                        live = False
-                    self.assertEqual(live, sim.driver_accepts(keys, seconds), (keys, seconds))
-        self.assertTrue(send.called)
+        sent = []
+        fake = SimpleNamespace(_guarded_activity_keys=lambda *a: sent.append(a))
+        for keys in (('a',), ('d',), ('w',), ('f',), ('space',), ('w', 'a')):
+            for seconds in (.06, .07, .12, .24, .95):
+                try:
+                    LinuxLiveInput.activity_keys(fake, keys, seconds, lambda: None)
+                    live = True
+                except RuntimeError as exc:
+                    self.assertEqual(str(exc), '不支持的操作')
+                    live = False
+                self.assertEqual(live, sim.driver_accepts(keys, seconds), (keys, seconds))
+        self.assertTrue(sent)
 
     def test_growing_offset_or_no_progress_stops_the_same_direction(self):
         for stem, cause in (('横移后偏差增长', '偏差由'), ('横移无进展', '无进展')):

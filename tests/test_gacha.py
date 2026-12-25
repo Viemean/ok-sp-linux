@@ -604,7 +604,9 @@ class StartTests(unittest.TestCase):
         self.after(task.order)
 
     def run_it(self, stop=None, busy=False):
-        with patch.dict(sys.modules, {'ok': NS(og=self.og)}), patch('src.start_queue.busy', return_value=busy):
+        lease_mgr = NS(held=busy)
+        with patch.dict(sys.modules, {'ok': NS(og=self.og)}), \
+                patch('src.daily_flow.actions.default_lease_manager', return_value=lease_mgr):
             return importer.run('存处', lambda *_: None, stop or threading.Event())
 
     def test_the_task_brings_the_result(self):

@@ -14,7 +14,7 @@ import sys
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.child_session_runtime import ChildInputBase
+from src.linux_live import LinuxLiveInput
 from src.daily_flow.modules import marker_walk as mw
 from src.daily_flow.modules.marker_vision import screen_bearing
 
@@ -56,7 +56,7 @@ class Case:
 def driver_accepts(keys, seconds, release_when):
     """按真实输入驱动的参数规则核对一次 activity_keys，不发送按键。"""
     try:
-        ChildInputBase.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
+        LinuxLiveInput.activity_keys(SimpleNamespace(_guarded_activity_keys=lambda *a: None),
                                      keys, seconds, lambda: None, release_when)
     except RuntimeError:
         return False

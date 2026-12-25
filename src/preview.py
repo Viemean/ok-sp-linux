@@ -1,6 +1,5 @@
 """通过 Qt 队列把任务结果传给主线程，复用框架截图查看器。"""
 from dataclasses import replace
-import sys
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot, Qt
 from PySide6.QtGui import QImage
@@ -30,25 +29,11 @@ class Preview(QObject):
         self.window = window
         self.dialog = None
         from ok import og
-        if sys.platform == 'win32':
-            from src import update_notice
-            update_notice.install(window)
-            from src.windows import install_auto_connect, install_game_start
-            install_game_start(og.app)
-            try:
-                install_auto_connect()
-            except Exception:
-                pass
-            try:
-                from src import log_overlay
-                log_overlay.install()
-            except Exception:
-                pass  # 日志小窗只是显示，装不上不影响启动
-            try:
-                from src import axis_overlay
-                axis_overlay.install()
-            except Exception:
-                pass  # 打轴提示条同上
+        try:
+            from src import axis_overlay
+            axis_overlay.install()
+        except Exception:
+            pass  # 打轴提示条装不上不影响启动
         self.pending_watch = PendingWatch(window)  # #68：有待核验记录时提示并给出只读入口
         # #143：主界面左侧常驻入口，关闭提示或重启后仍能找到。旧框架没有 add_page 时只保留其他入口。
         if callable(getattr(window, 'add_page', None)):
