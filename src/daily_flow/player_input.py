@@ -1,5 +1,6 @@
 """玩家最近一次键盘或鼠标输入。只读系统记录，不发送输入。"""
 import ctypes
+import sys
 import threading
 import time
 from collections import deque
@@ -11,6 +12,9 @@ class _LastInput(ctypes.Structure):
 
 def last_input_tick():
     """最后一次输入的系统时刻（毫秒）。只用来比较前后是否变化。"""
+    if sys.platform != 'win32':
+        # Gamescope + libei 隔离游戏会话与宿主桌面键鼠，不依赖 Win32 Raw Input 或物理 evdev。
+        return 0
     info = _LastInput(ctypes.sizeof(_LastInput), 0)
     ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
     return info.dwTime
@@ -18,6 +22,8 @@ def last_input_tick():
 
 def player_idle():
     """距最后一次键盘或鼠标输入的秒数。"""
+    if sys.platform != 'win32':
+        return float('inf')
     return ((ctypes.windll.kernel32.GetTickCount() - last_input_tick()) & 0xffffffff) / 1000
 
 
@@ -147,6 +153,10 @@ class PlayerInput:
     working = False
 
     def __enter__(self):
+        if sys.platform != 'win32':
+            # Gamescope + libei 隔离输入，无需监听宿主机物理键鼠。
+            self.working = True
+            return self
         threading.Thread(target=self._listen, name='PlayerInput', daemon=True).start()
         self.ready.wait(2)
         if not self.working:  # 听不到玩家操作就不能保证让开，宁可不接手
@@ -154,6 +164,8 @@ class PlayerInput:
         return self
 
     def __exit__(self, *_):
+        if sys.platform != 'win32':
+            return
         import win32con
         import win32gui
         win32gui.PostMessage(self.window, win32con.WM_CLOSE, 0, 0)

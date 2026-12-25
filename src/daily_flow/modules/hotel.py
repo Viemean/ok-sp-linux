@@ -100,12 +100,24 @@ def _same_target(a, b):
 
 def player_pressing():
     """玩家正按着键盘或鼠标。"""
+    import sys
+    if sys.platform != 'win32':
+        return False
     from win32api import GetAsyncKeyState
     return any(GetAsyncKeyState(key) & 0x8000 for key in PLAYER_KEYS)
 
 
 def window_away():
     """游戏不在前台（切到别的窗口或最小化）时返回原因。"""
+    import sys
+    if sys.platform != 'win32':
+        from ok import og
+        dm = getattr(og, 'device_manager', None)
+        cap = getattr(dm, 'capture_method', None) if dm is not None else None
+        win = getattr(cap, 'hwnd_window', None) if cap is not None else None
+        if win is not None and callable(getattr(win, 'is_foreground', None)):
+            return None if win.is_foreground() else '游戏不在前台'
+        return None
     from src.estate_live import window_ready
     return window_ready()
 

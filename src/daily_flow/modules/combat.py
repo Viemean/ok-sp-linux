@@ -795,7 +795,7 @@ def _controller(native, guard, on_attempt=None):
         native._wait_keys_clear(guard)
     else:
         native.clickable()
-    if getattr(native, 'is_child_session', False):
+    if getattr(native, 'is_child_session', False) or getattr(native, 'uses_driver_guard', False):
         def child_controller(button):
             pair = native._key_controller(button)
             guard()

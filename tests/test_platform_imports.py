@@ -24,6 +24,7 @@ NEEDS_PLATFORM = {
     'src.estate_input': 'win32gui、OK 截图与输入',
     'src.estate_live': 'pywin32、psutil、OK WGC 截图与 pynput 输入',
     'src.estate_local': 'win32gui、OK PostMessage 输入',
+    'src.linux_live': 'OK 输入接口（ok-script-linux 适配）',
     'src.estate_reader': 'OK 模板',
     'src.read_daily': 'OK 模板',
     'src.gacha.board': 'Qt',

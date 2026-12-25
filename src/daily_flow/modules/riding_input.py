@@ -14,7 +14,7 @@ _OWNED_VK = {
 
 def _manual_guard(owned, native=None):
     # OK 的 shift 在 Windows 上使用左 Shift。右 Shift 始终视为人工介入。
-    if getattr(native, 'is_child_session', False):
+    if getattr(native, 'is_child_session', False) or getattr(native, 'uses_driver_guard', False):
         # The child-session probe reports held keys in the game's session, not the host.
         # Keys the driver itself holds are passed as owned; anything else stops.
         down = set(native.manual_keys_pressed())

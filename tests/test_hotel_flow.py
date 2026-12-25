@@ -1,4 +1,5 @@
 import itertools
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1119,6 +1120,7 @@ class HotelFlowTests(unittest.TestCase):
         self.assertIn('combat',r.sent)
         self.assertIsNone(HotelProgress().room)  # New task starts a fresh session.
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows-only LiveInput')
     def test_activity_keys_allows_bounded_s_only(self):
         from src.estate_live import LiveInput
         native = object.__new__(LiveInput)

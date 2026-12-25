@@ -2,20 +2,27 @@ import os
 import sys
 from pathlib import Path
 
-from src.config import config_from_env
+from src.config import GAME_CLASS, GAME_EXE, build_config, config_from_env
 
 
+# [LINUX-PORT-CRITICAL] Pure Linux entry on ok-script-linux (Gamescope + Vulkan + libei)
 def create_app(config):
-    from pyappify import is_package_install
-    if (not is_package_install() and not Path('.git').exists()
-            and not os.getenv('PYAPPIFY_VERSION') and not os.getenv('PYAPPIFY_APP_VERSION')):
+    if sys.platform == 'win32':
+        from pyappify import is_package_install
+        if (not is_package_install() and not Path('.git').exists()
+                and not os.getenv('PYAPPIFY_VERSION') and not os.getenv('PYAPPIFY_APP_VERSION')):
+            os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
+        from src.windows import configure
+        from ok import OK, ConfigOption
+        from ok.util.GlobalConfig import basic_options, CREATE_DESKTOP_SHORTCUT, CREATE_START_MENU_SHORTCUT
+        from ok.ui.qt.common.config import cfg, Language
+        configure(config)
+    else:
         os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
-    from src.windows import configure
-    from ok import OK, ConfigOption
-    from ok.util.GlobalConfig import basic_options, CREATE_DESKTOP_SHORTCUT, CREATE_START_MENU_SHORTCUT
-    from ok.ui.qt.common.config import cfg, Language
+        from ok import OK, ConfigOption
+        from ok.util.GlobalConfig import basic_options
+        from ok.ui.qt.common.config import cfg, Language
 
-    configure(config)
     from src.task_settings import install as install_task_settings
     install_task_settings()
     from src.template_scale import install as install_template_scale
@@ -35,18 +42,23 @@ def create_app(config):
         cfg.set_language(Language.CHINESE_SIMPLIFIED)
     first = not Path(config['config_folder'], basic_options.name + '.json').exists()
     app = OK(config)
-    if config.get('oksp_start_from_ui') and app.should_init_task_manager_headless():
-        # 无界面模式不会触发 Preview.on_show_main_window。
-        from src.windows import install_game_start
-        install_game_start(app.headless_app)
+    if sys.platform == 'win32':
+        if config.get('oksp_start_from_ui') and app.should_init_task_manager_headless():
+            # 无界面模式不会触发 Preview.on_show_main_window。
+            from src.windows import install_game_start
+            install_game_start(app.headless_app)
+    else:
+        from src.linux_live import prepare_linux_defaults
+        prepare_linux_defaults(app.device_manager)
     # 尺寸不对时改不改由「分辨率不对时自动改」决定，受支持的尺寸从不改动，框架的这个开关不再起作用，不显示。
     app.global_config.config_options[basic_options.name].config_type['Auto Resize Game Window'] = {'hidden': True}
     if first:
         options = app.global_config.get_config(basic_options)
         options['Start/Stop'] = 'None'
         options['Auto Resize Game Window'] = False
-        options[CREATE_DESKTOP_SHORTCUT] = False
-        options[CREATE_START_MENU_SHORTCUT] = False
+        if sys.platform == 'win32':
+            options[CREATE_DESKTOP_SHORTCUT] = False
+            options[CREATE_START_MENU_SHORTCUT] = False
     if config.get('child_session') and app.task_executor is not None:  # 安装路径不支持时 OK 不建执行器
         from src.child_session_runtime import activate_initial_capture, prepare_child_app, prepare_device_manager
         prepare_child_app(app)
@@ -141,10 +153,6 @@ def _consume_flag(argv, flag):
 
 def main():
     os.chdir(Path(__file__).resolve().parent)
-    import pyappify
-    if pyappify.is_package_install():
-        pyappify.install_portable_launcher()
-    from src.windows import choose, game_config
     argv = sys.argv
     task_args = argv[1:]  # 提权后的进程重新解析原始参数
     # 仅消费本项目的开关；-h/--headless 属于框架参数，保留给后续运行时。
@@ -160,26 +168,41 @@ def main():
             raise RuntimeError('--child-session 不能与只读诊断入口同时使用')
         if '-h' in argv or '--headless' in argv:
             raise RuntimeError('--child-session 需要图形界面来显示 Child Session 页并启动子会话 agent')
-    if tools:
-        config = choose(tools=True)
-    elif os.getenv('OK_SP_GAME_EXE', '').strip():
-        config = config_from_env()
-    else:
-        task = resolve_task_args(argv, combat=combat, activities=activities)
-        if task and not child_session and sys.platform == 'win32':
-            ensure_task_admin(task_args)
-        if child_session:
-            from src.windows import connect_child_session
-            config = connect_child_session()
+    if sys.platform == 'win32':
+        import pyappify
+        if pyappify.is_package_install():
+            pyappify.install_portable_launcher()
+        from src.windows import choose, game_config
+        if tools:
+            config = choose(tools=True)
+        elif os.getenv('OK_SP_GAME_EXE', '').strip():
+            config = config_from_env()
         else:
-            config = game_config()
+            task = resolve_task_args(argv, combat=combat, activities=activities)
+            if task and not child_session:
+                ensure_task_admin(task_args)
+            if child_session:
+                from src.windows import connect_child_session
+                config = connect_child_session()
+            else:
+                config = game_config()
+            if config:
+                register_tasks(config, combat=combat, activities=activities)
+                if not child_session:
+                    # 专项入口保留原有编号，普通桌面的第一项只启动并登录。
+                    tasks = config['onetime_tasks']
+                    tasks.insert(len(tasks) if combat or activities else 0, ['src.tasks.LauncherTask', 'LauncherTask'])
         if config:
+            create_app(config).start()
+    else:
+        if tools:
+            config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace', diagnostics=True)
+        elif os.getenv('OK_SP_GAME_EXE', '').strip():
+            config = config_from_env()
+        else:
+            resolve_task_args(argv, combat=combat, activities=activities)
+            config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace')
             register_tasks(config, combat=combat, activities=activities)
-            if not child_session:
-                # 专项入口保留原有编号，普通桌面的第一项只启动并登录。
-                tasks = config['onetime_tasks']
-                tasks.insert(len(tasks) if combat or activities else 0, ['src.tasks.LauncherTask', 'LauncherTask'])
-    if config:
         create_app(config).start()
 
 
@@ -187,10 +210,13 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        import ctypes
         import traceback
         Path('logs').mkdir(exist_ok=True)
         Path('logs/startup.log').write_text(traceback.format_exc(), encoding='utf-8')
-        if '-h' not in sys.argv and '--headless' not in sys.argv:
-            ctypes.windll.user32.MessageBoxW(0, f'{exc}\n详情见 logs/startup.log', 'ok-sp 启动失败', 16)
+        if sys.platform == 'win32':
+            if '-h' not in sys.argv and '--headless' not in sys.argv:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(0, f'{exc}\n详情见 logs/startup.log', 'ok-sp 启动失败', 16)
+        else:
+            print(f'ok-sp 启动失败: {exc}\n详情见 logs/startup.log', file=sys.stderr)
         raise

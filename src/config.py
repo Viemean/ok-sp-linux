@@ -1,6 +1,7 @@
 """纯视觉测试配置，按 ok-script 3.0.26 接口构造。"""
 import os
 import re
+import sys
 
 
 VERSION = 'v0.0.37'
@@ -65,10 +66,13 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
     exe = exe.strip()
     if not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]+\.exe', exe, re.I):
         raise ValueError('请填写任务管理器中的实际进程文件名（含 .exe），不要填写路径。')
+    # [LINUX-PORT-CRITICAL] Use Vulkan (obs-vkcapture) + X11_Direct fallback on Linux
+    capture_methods = ['WGC', 'BitBlt_RenderFull', 'BitBlt'] if sys.platform == 'win32' else ['Vulkan', 'X11_Direct']
+    gui_icon = 'assets/ok-sp.ico' if sys.platform == 'win32' else 'assets/ok-sp.png'
     windows = {
         'exe': [exe],
         'start_exe': False,
-        'capture_method': ['WGC', 'BitBlt_RenderFull', 'BitBlt'],
+        'capture_method': capture_methods,
         'require_bg': False,
     }
     if hwnd_class.strip():
@@ -80,7 +84,7 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
     return {
         'gui': {'type': 'qt', 'window_size': {'width': 1200, 'height': 800, 'min_width': 900, 'min_height': 560}},
         'gui_title': 'ok-sp助手',
-        'gui_icon': 'assets/ok-sp.ico',
+        'gui_icon': gui_icon,
         'version': VERSION,
         'mirrorchyan_rid': MIRRORCHYAN_RID,
         'debug': False,

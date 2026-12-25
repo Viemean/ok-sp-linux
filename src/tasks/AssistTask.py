@@ -1,6 +1,7 @@
 """实时辅助：开着就一直看画面，出现战斗、剧情或地图上点开的地点才动手，结束后继续等。
 
 玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；F10 停止全部实时辅助。"""
+import sys
 from time import monotonic
 
 from ok import TriggerTask
@@ -26,6 +27,8 @@ YIELD = ('手动', '按键或鼠标', '光标', '鼠标不在', '窗口失焦', 
 
 
 def f10_down():
+    if sys.platform != 'win32':
+        return False
     import win32api
     return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
 
@@ -40,8 +43,10 @@ class Assist(TriggerTask):
     _hits = 0
 
     def on_foreground(self):
-        import win32gui
         window = getattr(self.executor.method, 'hwnd_window', None)  # 刷新失败会撤掉截图方式
+        if sys.platform != 'win32':
+            return bool(window and callable(getattr(window, 'is_foreground', None)) and window.is_foreground())
+        import win32gui
         return bool(window and window.hwnd) and win32gui.GetForegroundWindow() == window.hwnd
 
     def picture(self):
@@ -50,6 +55,8 @@ class Assist(TriggerTask):
         if frame is None:
             return None
         if unsupported_reason(frame.shape[:2][::-1]):
+            if sys.platform != 'win32':
+                return None
             from src.windows import fix_live_size
             self._bound = False  # 窗口尺寸变了，接手前重新核对
             fix_live_size()

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -81,7 +82,7 @@ class CoreTests(unittest.TestCase):
         self.assertFalse({'DailyUnifiedTask', 'GameEstateTask'} & {name for _, name in cfg['onetime_tasks']})
         self.assertEqual(cfg['windows']['title'], '测试 1')
         self.assertEqual(cfg['windows']['hwnd_class'], 'Example')
-        self.assertEqual(cfg['windows']['capture_method'][0], 'WGC')
+        self.assertEqual(cfg['windows']['capture_method'][0], 'WGC' if sys.platform == 'win32' else 'Vulkan')
         self.assertTrue(cfg['ocr']['default']['params']['use_openvino'])
 
     def test_no_game_templates(self):
