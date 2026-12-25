@@ -62,7 +62,7 @@ def record_kind(record):
 
 def valid_time(value) -> bool:
     """格式与 begin 写出的一致，且是真实存在的日期时间，时区偏移不超过 ±14:00。"""
-    if not isinstance(value, str) or not CREATED.fullmatch(value):
+    if not isinstance(value, str) or not CREATED.fullmatch(value) or int(value[11:13]) >= 24:
         return False
     try:
         offset = datetime.fromisoformat(value).utcoffset()
