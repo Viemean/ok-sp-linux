@@ -930,8 +930,12 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             # 仅在原页原目标仍清晰可见时重试。牌序、已选、弃牌和出牌次数均在签名中。
             card = (mode == 'vine' and page == 'hand' and point[1] in (780, 965)
                     and len(state.get('cards', ())) in vine_rules.LIVE_HAND_COUNTS and state.get('selected') is not None)
-            # 回合胜利点空白后仍停在同页：按原重试次数和间隔，经发送前复核后有限重试。
-            safe_retry = (card or (mode == 'vine' and page in ('challenge','loss_summary','win_summary','round_win')))
+            # 非消费局内制作及活动导航按钮（不消耗资源）：经发送前复核后按 retry_limit / retry_delay 有限重试。
+            # 领奖、出牌、弃牌、商店购买等不可逆操作不自动重试。
+            safe_retry = (card
+                          or (mode == 'vine' and page in ('challenge','loss_summary','win_summary','round_win'))
+                          or (mode == 'coffee' and page in ('beans','extras'))
+                          or (mode in ('coffee','vine') and page in ('daily','active','stage','start')))
             retry = (safe_retry and same and signature == previous
                      and retried < retry_limit and now-changed >= retry_delay)
             # 单张已按预期抬起/落下，当前帧和下次悬停帧即可构成双帧核验。
