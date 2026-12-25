@@ -169,3 +169,18 @@ class HotelDoorTest(unittest.TestCase):
         self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((2,8),None))
         self.frame[248:265,251:254] = 212
         self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((2,8),'I'))
+
+    def test_wide_tier_five_is_cross_checked_by_line_and_tight(self):
+        self.words[(30,108,395,281)] = ('进度', '12/12', '50', '辉煌岁月层级难度V')
+        for line, tight, expected in (
+                ('辉煌岁月层级难度IV', '辉煌岁月层级难度IV', 'IV'),
+                ('辉煌岁月层级难度IV', '辉煌岁月层级难度', 'IV'),
+                ('辉煌岁月层级难度V', '辉煌岁月层级难度V', 'V'),
+                ('辉煌岁月层级难度V', '辉煌岁月层级难度', 'V'),
+                ('辉煌岁月层级难度IV', '辉煌岁月层级难度V', None),
+                ('辉煌岁月层级难度', '辉煌岁月层级难度', None),
+                ('辉煌岁月层级难度III', '辉煌岁月层级难度III', None)):
+            with self.subTest(line=line, tight=tight):
+                self.words[(28,235,410,280)] = (line,)
+                self.words[(30,240,290,275)] = (tight,)
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((12,12), expected))

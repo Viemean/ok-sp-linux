@@ -93,15 +93,22 @@ def _room_evidence(frame, task):
 
     # 强制保留明确的高难度；不能因后面有其他文字而降为局部残缺读数 I。
     wide = ''.join(words)
-    if hard := _HARD.search(wide):
-        return progress, hard[1]
+    wide_hard = _HARD.search(wide)
+    if wide_hard and wide_hard[1] != 'V':
+        return progress, wide_hard[1]
     line = ''.join(_read(frame, task, 28, 235, 410, 280))
-    if hard := _HARD.search(line):
-        return progress, hard[1]
+    line_hard = _HARD.search(line)
+    if not wide_hard and line_hard:
+        return progress, line_hard[1]
     # 靠近门时两处宽裁区都可能只读到「难度」。窄裁区仅用于拦截，不能授权。
     tight = ''.join(_read(frame, task, 30, 240, 290, 275))
-    if hard := _HARD.fullmatch(tight):
-        return progress, hard[1]
+    tight_hard = _HARD.fullmatch(tight)
+    if wide_hard:
+        # wide 裁区容易漏掉 IV 里的竖线 I 而误读成 V，需用 line / tight 复核。
+        checks = {m[1] for m in (line_hard, tight_hard) if m}
+        return progress, checks.pop() if checks in ({'IV'}, {'V'}) else None
+    if tight_hard:
+        return progress, tight_hard[1]
     # 720p 时 OCR 经常漏掉孤立的 I。两处完整标题加独立竖线及两侧空白复核。
     easy_reads = (_EASY, _EASY[:-1], _EASY[:-1]+'1', _EASY[:-1]+'|', _EASY[:-1]+'「', _EASY[:-1]+'!')
     if (line in easy_reads and tight in easy_reads
