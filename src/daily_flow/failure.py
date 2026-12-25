@@ -329,6 +329,7 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
     (r'领取次数已变更，停止本轮|已关闭下一关或调整领奖设置，停止自动连关', _S, None, '确认设置后再启动'),
     (r'活动导航模板不完整，请从活动现场启动', _S, '活动导航模板不完整', '从营业列表启动，或' + REINSTALL),
     (r'缺少活动识别模板，.*', _S, '缺少活动识别模板', REINSTALL),
+    (r'空闲行程已不足 \d+ 点，共核验领取 \d+ 次，消耗 \d+ 点空闲行程', Kind.FINISHED, None, ''),
     (r'已核验领取 (?P<n>\d+)/(?P<cap>\d+)，消耗 (?P<spent>\d+) 点空闲行程，末笔道具 \d+', Kind.VERIFIED,
      '领奖到账画面已核验，共消耗 {spent} 点空闲行程', ''),
     (r'到达结算页，未领取。本轮核验消耗 0 点空闲行程', Kind.FINISHED, '到达结算页，未领奖', ''),

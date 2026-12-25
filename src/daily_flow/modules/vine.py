@@ -103,8 +103,8 @@ def tutorial_title(frame, task):
 def skip_to_next(task):
     config = getattr(task, 'config', {})
     count = config.get('领取次数')
-    return (type(count) is int and count == 0 and config.get('通关后进入下一关') is True
-            and config.get('当前关为末关') is False)
+    return (type(count) is int and count == 0 and config.get('刷到空闲行程用完') is not True
+            and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
 
 
 PAID_ADVANCE_OPTION = '胜利领奖后继续下一关'
@@ -113,7 +113,8 @@ PAID_ADVANCE_OPTION = '胜利领奖后继续下一关'
 def continue_paid(task):
     config = getattr(task, 'config', {})
     count = config.get('领取次数')
-    return (type(count) is int and count > 0 and config.get(PAID_ADVANCE_OPTION) is True
+    paid = config.get('刷到空闲行程用完') is True or (type(count) is int and count > 0)
+    return (paid and config.get(PAID_ADVANCE_OPTION) is True
             and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
 
 

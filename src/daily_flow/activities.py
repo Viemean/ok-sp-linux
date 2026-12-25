@@ -187,7 +187,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
     repeats = int(task.config['末关额外次数'])
     marked_last = task.config['当前关为末关'] is True
     advance = task.config['通关后进入下一关'] is True
-    count = task.config.get('领取次数', 0)
+    claim_all = task.config.get('刷到空闲行程用完') is True
+    raw_count = task.config.get('领取次数', 0)
+    count = raw_count
     advanced = getattr(task, 'vine_retry', {})
     reread_limit = advanced.get('红藤重新识别次数', 3)
     if type(reread_limit) is not int or not 1 <= reread_limit <= 5:
@@ -201,9 +203,14 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
     if type(retry_delay) is not int or not 1 <= retry_delay <= 5:
         retry_delay = 2
     retried = 0
-    if type(count) is not int or not 0 <= count <= 10:
+    if claim_all:
+        from src.daily_flow.modules import coffee_reward, vine_reward, riding_reward
+        reward = {'coffee': coffee_reward, 'vine': vine_reward, 'riding': riding_reward}[mode]
+        count = 300 // reward.COST
+        task.info_set('本轮行程上限', count * reward.COST)
+    elif type(count) is not int or not 0 <= count <= 10:
         return '领取次数须为 0 到 10 的整数'
-    if count:
+    elif count:
         from src.daily_flow.modules import coffee_reward, vine_reward, riding_reward
         reward = {'coffee': coffee_reward, 'vine': vine_reward, 'riding': riding_reward}[mode]
         task.info_set('本轮行程上限', count * reward.COST)
@@ -302,7 +309,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
 
     def guard(holding=False):
         lease.assert_valid()
-        if type(task.config.get('领取次数', 0)) is not int or task.config.get('领取次数', 0) != count:
+        if (task.config.get('刷到空闲行程用完') is True) != claim_all:
+            raise RuntimeError('领取次数已变更，停止本轮')
+        if not claim_all and (type(task.config.get('领取次数', 0)) is not int or task.config.get('领取次数', 0) != raw_count):
             raise RuntimeError('领取次数已变更，停止本轮')
         if mode == 'vine' and advancing:
             from src.daily_flow.modules.vine import continue_paid, skip_to_next
@@ -850,11 +859,16 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     raise reward.RewardUncertain(error.detail, f'。此前已核验领取 {completed}/{count}，'
                                                  f'已核验消耗 {spent} 点空闲行程，不含本笔') from error
                 if cost != reward.COST:
-                    if mode == 'vine' and getattr(cost, 'text', ''):
-                        return (f'红藤领奖{cost.text}。已核验领取 {completed}/{count}，'
+                    detail = getattr(cost, 'text', '')
+                    if claim_all and '空闲行程不足' in detail:
+                        if mode == 'vine':
+                            task.vine_paid_receipt = False
+                        return f'空闲行程已不足 {reward.COST} 点，共核验领取 {completed} 次，消耗 {spent} 点空闲行程'
+                    if mode == 'vine' and detail:
+                        return (f'红藤领奖{detail}。已核验领取 {completed}/{count}，'
                                 f'已核验消耗 {spent} 点空闲行程')
-                    if getattr(cost, 'text', ''):
-                        return f'奖励或行程未确认（{cost.text}），已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
+                    if detail:
+                        return f'奖励或行程未确认（{detail}），已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
                     return f'奖励或行程未确认，已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
                 completed += 1
                 spent += cost

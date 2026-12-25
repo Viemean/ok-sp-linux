@@ -86,6 +86,7 @@ def _business(frame, find, task, *, expected=None):
 def campaign_enabled(task):
     config = getattr(task, 'config', {})
     return (config.get('通关后进入下一关') is True and not config.get('领取次数', 0)
+            and config.get('刷到空闲行程用完') is not True
             and config.get('当前关为末关') is not True)
 
 

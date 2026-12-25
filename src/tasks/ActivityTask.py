@@ -13,6 +13,7 @@ from src.daily_flow.modules import coffee, vine
 
 TIMEOUT = '总超时（秒）'
 CLAIMS = '领取次数'
+CLAIM_ALL = '刷到空闲行程用完'
 NEXT = '通关后进入下一关'
 LAST = '当前关为末关'
 EXTRA = '末关额外次数'
@@ -27,7 +28,7 @@ class _ActivityTask(stop_outcome.StopReport, BaseTask):
         self.name = self.title
         self.icon = icon('scan')
         self.description = f'从大世界、主菜单、{self.start_page}启动。结算不领取消耗空闲行程的奖励。'
-        self.default_config.update({CLAIMS: 0, NEXT: True, LAST: False, EXTRA: 0, TIMEOUT: 900})
+        self.default_config.update({CLAIMS: 0, CLAIM_ALL: False, NEXT: True, LAST: False, EXTRA: 0, TIMEOUT: 900})
         self.config_type[CLAIMS] = {'min': 0, 'max': 10}
         self.config_type[LAST] = {'sub_configs': {True: [EXTRA]}}
         self.config_type[EXTRA] = {'min': 0, 'max': 30}
@@ -42,7 +43,7 @@ class _ActivityTask(stop_outcome.StopReport, BaseTask):
         with acquire_window_lease() as lease:
             self.note_start(journal)
             count = self.config.get(CLAIMS)
-            if type(count) is int and 0 < count <= 10:
+            if self.config.get(CLAIM_ALL) is True or (type(count) is int and 0 < count <= 10):
                 journal = journal.for_module(self.mode)
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
@@ -67,11 +68,13 @@ class CoffeeTask(_ActivityTask):
         self.instructions = ('可从咖啡机、营业列表或制作中启动。选中前置关卡后可连续挑战到「理论与实践」。'
                              '默认不领奖；领奖每次消耗 20 点空闲行程，须核验到账。按住 F10 停止。')
         self.default_config[TIMEOUT] = 1800
-        task_settings.arrange(self, [CLAIMS, NEXT], [LAST, TIMEOUT], descriptions={
+        task_settings.arrange(self, [CLAIMS, CLAIM_ALL, NEXT], [LAST, TIMEOUT], descriptions={
             CLAIMS: '0 不领奖，每次领取消耗 20 点行程。',
+            CLAIM_ALL: '默认关。开启后忽略领取次数，一直领奖重开直到空闲行程不足 20 点。',
             NEXT: '领取次数为 0 时仍可免费连关。',
         }, tips={
             CLAIMS: '大于 0 时按已核验次数重开当前关，达到次数即停；每笔只允许消耗 20 点行程，须核验到账。',
+            CLAIM_ALL: '上限按游戏 300 点空闲行程换算（最多 15 次）；每笔仍核验余额与到账。',
             NEXT: '从选中的前置关开始，确认解锁后继续下一关，末关结算后停。只在不领奖时生效。',
         })
 
@@ -107,11 +110,12 @@ class VineTask(_ActivityTask):
         self.config_type[POLICY_OPTION] = {'options': list(POLICIES)}
         self.config_type[vine.RETRY_OPTION] = {'min': 0, 'max': 4}
         task_settings.arrange(
-            self, [CLAIMS],
+            self, [CLAIMS, CLAIM_ALL],
             [POLICY_OPTION, SHOP_OPTION, SALE_OPTION, AUTO_ROLE_OPTION, vine.PAID_ADVANCE_OPTION,
              vine.RETRY_OPTION, NEXT, LAST, TIMEOUT],
             descriptions={
                 CLAIMS: '0 不领奖，每次领取消耗 5 点行程。',
+                CLAIM_ALL: '默认关。开启后忽略领取次数，一直领奖重开直到空闲行程不足 5 点。',
                 POLICY_OPTION: '默认 E_s。',
                 SHOP_OPTION: '只用本局线索，不刷新商店，不消耗行程。',
                 SALE_OPTION: '出售不可撤销。',
