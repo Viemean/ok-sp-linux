@@ -57,8 +57,9 @@ TAKEN_OVER = '检测到手动按键，停止活动输入。'  # 已经进门，�
 # 鼠标键、Shift Ctrl Alt Esc Win、空格、123、WASD、EFQ
 PLAYER_KEYS = 1, 2, 4, 16, 17, 18, 27, 32, 49, 50, 51, 65, 68, 69, 70, 81, 83, 87, 91, 92
 # 连着弹出几页也逐页处理；它们不算在去旅馆的路上走了一步
-POPUPS = frozenset(page[0] for page in (hotel_special.BONUS_CONTINUE, hotel_special.BLANK_CONTINUE,
-                                        hotel_special.CATALYST_REFORGE))
+POPUPS = frozenset((*(page[0] for page in (hotel_special.BONUS_CONTINUE, hotel_special.BLANK_CONTINUE,
+                                            hotel_special.CATALYST_REFORGE)),
+                     hotel_special.MODE_SWITCH_CANCEL))
 _BOSS_TITLE = re.compile(r'击败[\u4e00-\u9fffA-Za-z0-9·・\-]{2,16}')
 
 
@@ -489,6 +490,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
             return reforge
         if claim_pending() and hotel_reward.popup(frame, task):
             return hotel_reward.CLAIM
+        if raw is None and monotonic() - changed >= 1.5:
+            mode_cancel = hotel_special.mode_switch_cancel_action(frame, task)
+            if mode_cancel:
+                return mode_cancel
         blank = hotel_special.blank_overlay_action(frame, task)
         if blank:
             return blank
@@ -971,7 +976,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
                     walked_in = False
                     reenter_state = None
                     reenter_room = None
-                    run.door_walked = run.passed = False
+                    run.door_walked = run.passed = run.provisional = False
                     door_kind, passes = None, 0
                     previous = last_problem = None
                     changed = monotonic()
@@ -1372,7 +1377,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 continue
             def before_click():
                 guard()
-                if action in (hotel_special.EVENT_CONTINUE, hotel_special.BONUS_CONTINUE, hotel_special.BLANK_CONTINUE) and getattr(native, 'point', None) is not None:
+                if (action in (hotel_special.EVENT_CONTINUE, hotel_special.BONUS_CONTINUE, hotel_special.BLANK_CONTINUE)
+                        or label == hotel_special.MODE_SWITCH_CANCEL) and getattr(native, 'point', None) is not None:
                     fresh, _ = sample()
                     room_now, tier_now = hotel_door.room_evidence(fresh,task)
                     if stop_reason(fresh,room_now,tier_now) or room_now != raw or event_overlay(fresh,room_now) != action:

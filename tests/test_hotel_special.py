@@ -302,3 +302,27 @@ class FreeSouvenirTests(TestCase):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
         with patch.dict(self.labels, {(1050, 952, 1220, 1026): ('确认',)}):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
+
+    def test_mode_switch_cancel_requires_title_body_and_button_order(self):
+        def box(name, x, y, w=60, h=30):
+            return SimpleNamespace(name=name, x=x, y=y, width=w, height=h)
+
+        good = [
+            box('模式切换', 180, 140),
+            box('您的操作水平完全能够应对简化模式下的战斗，是否切换为经典模式？', 100, 320, 800, 30),
+            box('取消', 560, 520),
+            box('确认', 880, 520),
+        ]
+        self.task.ocr = lambda **kw: good
+        self.assertEqual(
+            special.mode_switch_cancel_action(self.frame, self.task),
+            (special.MODE_SWITCH_CANCEL, (180 + 560 + 30, 240 + 520 + 15)),
+        )
+        # 缺少标题、正文不对或按钮顺序颠倒时必须拒绝点击。
+        for bad in (
+            good[1:],
+            [good[0], box('是否退出当前房间', 100, 320, 400, 30), good[2], good[3]],
+            [good[0], good[1], box('确认', 560, 520), box('取消', 880, 520)],
+        ):
+            self.task.ocr = lambda _bad=bad, **kw: _bad
+            self.assertIsNone(special.mode_switch_cancel_action(self.frame, self.task))

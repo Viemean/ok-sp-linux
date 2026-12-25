@@ -1423,3 +1423,51 @@ class HotelFlowTests(unittest.TestCase):
             msg, actions = self.simulate([scene('door',(2,12),'I'), scene('battle'), scene('reforge'), scene('paid')])
         self.assertEqual(actions, ['w','combat','f'])
         self.assertIn('非免费', msg)
+
+    def test_mode_switch_popup_cancels_and_continues(self):
+        special = hotel.hotel_special
+        # 模拟：在 5/12 弹出「模式切换」时点击「取消」保持简化模式，随后正常走下一扇门。
+        cancel_act = (special.MODE_SWITCH_CANCEL, (846, 796))
+        with patch.object(special, 'mode_switch_cancel_action', side_effect=lambda f, *a:
+                          cancel_act if f[0] == 'mode_popup' else None):
+            msg, actions = self.simulate([
+                scene('start', (5, 12), 'I'),
+                scene('mode_popup'),
+                scene('door', (5, 12), 'I'),
+                scene('paid'),
+            ], count=10)
+        self.assertIn(f'hotel_{special.MODE_SWITCH_CANCEL}', actions)
+        self.assertIn('w', actions)
+        self.assertIn('非免费', msg)
+
+    def test_reenter_clears_provisional_flag(self):
+        # 12-25 实机：wait_by_hand 接回同房战斗使 run.provisional 为 True，
+        # 自动重进回到 5/12 后必须一并清零 provisional，才能继续认出选门提示。
+        orig_init = hotel.HotelProgress.__init__
+        runs = []
+
+        def capture_init(this):
+            orig_init(this)
+            runs.append(this)
+
+        with patch.object(hotel.HotelProgress, '__init__', capture_init), \
+                patch.object(hotel.hotel_entry, 'renew_action', side_effect=lambda f, *a, **kw:
+                             ('续订客房', (1742, 988)) if f[0] == 'lobby' else None), \
+                patch.object(hotel.hotel_entry, 'entry_action', return_value=None), \
+                patch.object(hotel.hotel_special, 'pause_save_action', side_effect=lambda f, *a:
+                             ('保留进度', (210, 895)) if f[0] == 'pause' else None):
+            msg, actions = self.simulate(
+                [scene('start', (5, 12), 'I')]*4
+                + [scene('battle')]*3
+                + [scene('unknown', (5, 12), 'I')]*280
+                + [scene('pause')]*4
+                + [scene('lobby')]*4
+                + [scene('door', (5, 12), 'I')]*8
+                + [scene('paid')]*3,
+                count=1,
+                on_battle=lambda *a, **kw: runs[-1].begin_provisional(),
+            )
+        self.assertIn('hotel_续订客房', actions)
+        self.assertIn('w', actions)
+        self.assertFalse(runs[-1].provisional)
+        self.assertIn('非免费', msg)

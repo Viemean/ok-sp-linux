@@ -1,6 +1,8 @@
 """旅馆特殊页与免费纪念品选择，识别补给商店、宝箱和退房提示。"""
 import re
 
+from unicodedata import normalize
+
 from src.daily_flow.modules.training_reward_vision import button_key, f_prompt
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.ocr import blank_hint
@@ -691,4 +693,42 @@ def quit_confirm_action(frame, task) -> tuple[str, tuple[int, int]] | None:
             except (AttributeError, TypeError):
                 continue
             return '确认退出战斗', (cx, cy)
+    return None
+
+
+MODE_SWITCH_CANCEL = '取消切换经典模式'
+
+
+def mode_switch_cancel_action(frame, task):
+    """战斗中弹出「模式切换」（询问是否切换经典模式）时，仅点击「取消」保持简化模式。"""
+    shape = getattr(frame, 'shape', ())
+    if len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3:
+        return None
+    if not callable(getattr(task, 'ocr', None)):
+        return None
+    l, t, r, b = 180, 240, 1740, 940
+    boxes = task.ocr(frame=frame[t:b, l:r, :3], threshold=.75, log=False, screenshot=False)
+    items = []
+    for word in boxes or ():
+        name = getattr(word, 'name', '')
+        if not isinstance(name, str):
+            continue
+        text = ''.join(normalize('NFKC', name).split())
+        if not text:
+            continue
+        try:
+            cx = round(l + word.x + word.width / 2)
+            cy = round(t + word.y + word.height / 2)
+        except (AttributeError, TypeError):
+            continue
+        items.append((text, cx, cy))
+    if not any(text == '模式切换' for text, _, _ in items):
+        return None
+    if '是否切换为经典模式' not in ''.join(text for text, _, _ in items):
+        return None
+    cancels = [(cx, cy) for text, cx, cy in items if text == '取消']
+    confirms = [(cx, cy) for text, cx, cy in items if text == '确认']
+    for cx, cy in cancels:
+        if any(abs(cy - oy) <= 40 and 100 <= ox - cx <= 600 for ox, oy in confirms):
+            return MODE_SWITCH_CANCEL, (cx, cy)
     return None
