@@ -54,6 +54,7 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
     # [LINUX-PORT-CRITICAL] Expose Vulkan (obs-vkcapture) and PipeWire (Gamescope) with libei/UInput on Linux
     windows = {
         'exe': [exe],
+        'audio_targets': ['silverpalaceclient', 'silverpalace'],
         'start_exe': False,
         'capture_method': ['Vulkan', 'PipeWire'],
         'interaction': ['libei', 'UInput'],
