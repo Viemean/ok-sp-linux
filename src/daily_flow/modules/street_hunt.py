@@ -518,7 +518,7 @@ class HuntRun(BountyRun):
     def run(self):
         """做到设定的上限，或把巡逻点走完一圈。返回本次的结果说明。"""
         plan, tour, checked = self.plan, None, -1
-        self.task.info_set('当前模块', self.NAME)       # 日志小窗的标题
+        self.task.info_set('当前模块', self.NAME)
         self.home()                     # 查完操作模式停在主菜单上
         while True:
             if plan.limit and len(self.done) >= plan.limit:

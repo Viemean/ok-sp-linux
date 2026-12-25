@@ -824,7 +824,7 @@ class RunnerEntryTests(unittest.TestCase):
         self.assertIn('读数不全', result.report)
 
     def test_slow_fresh_read_reports_timeout(self):
-        result, driver, flow = self.cycle([(READY, None)], slow_fresh=11)
+        result, driver, flow = self.cycle([(READY, None)], slow_fresh=26)
         self.assertEqual(driver.sent, [ESC, CITY])
         self.assertIn('超时', result.error)
         self.assertNotIn('页面或目标变化', result.error)
