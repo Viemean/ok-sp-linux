@@ -284,17 +284,21 @@ _EVENT_DANGER_OPTION_WORDS = ('购买确认', '确认购买', '立即购买', '�
 _EVENT_REJECT_SPEAKERS = ('补给商店', '商店', '住宿激励', '客房寻珍', '纪念品选择', '礼宾卡选择', '催化剂选择')
 _EVENT_OPTION_NOISE = frozenset({'', '米', 'F', 'ESC', 'esc'})
 _EVENT_PRICE_ONLY_RE = None
+_EVENT_OPTION_CHAR_RE = re.compile(r'[\u4e00-\u9fffA-Za-z0-9]')
+_EVENT_OPTION_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
 
 
 def _is_price_or_noise_option(text: str) -> bool:
-    import re
     global _EVENT_PRICE_ONLY_RE
     if _EVENT_PRICE_ONLY_RE is None:
         _EVENT_PRICE_ONLY_RE = re.compile(r'^[0-9０-９xX×/+\-.,，。·:\s]+$')
     clean = text.strip()
-    if clean in _EVENT_OPTION_NOISE:
+    if clean in _EVENT_OPTION_NOISE or '*' in clean:
         return True
     if _EVENT_PRICE_ONLY_RE.fullmatch(clean):
+        return True
+    # 拦截单字（如「人」）和纯符号/数字乱码（如「*1**11*」）；保留「217号」等含中文数字选项。
+    if not _EVENT_OPTION_CJK_RE.search(clean) or len(_EVENT_OPTION_CHAR_RE.findall(clean)) < 2:
         return True
     return any(w in clean for w in _EVENT_DANGER_OPTION_WORDS)
 

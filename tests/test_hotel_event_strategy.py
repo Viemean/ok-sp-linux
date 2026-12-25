@@ -254,6 +254,22 @@ class GenericDialogueAndOptionIntegrationTests(unittest.TestCase):
         self.task.info_set.assert_called_once()
         self.assertEqual(self.task.info_set.call_args.args[0], '旅馆事件策略')
 
+    def test_single_char_and_asterisk_noise_options_are_ignored_but_room_numbers_pass(self):
+        for bad in ('人', '****', '*1**11*', '*1**1*', '***1*'):
+            self.assertTrue(special._is_price_or_noise_option(bad), bad)
+        for good in ('217号', '237号', '不要回头。'):
+            self.assertFalse(special._is_price_or_noise_option(good), good)
+        self.labels.update({
+            special.EVENT_DIALOGUE_SPEAKER: ('希尔伯特旅馆',),
+            special.EVENT_DIALOGUE_LINE: ('走廊里传来奇怪的回声。',),
+        })
+        self.option_boxes = [
+            self._word('人', 1300, 500, w=20),
+            self._word('*1**11*', 1300, 560, w=80),
+        ]
+        action = special.phone_dialogue(self.frame, self.task, (3, 12))
+        self.assertEqual(action, ('事件对白·推进(希尔伯特旅馆)', special.EVENT_DIALOGUE_ADVANCE))
+
 
 if __name__ == '__main__':
     unittest.main()
