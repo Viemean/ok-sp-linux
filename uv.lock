@@ -631,9 +631,9 @@ wheels = [
 ]
 
 [[package]]
-name = "ok-sp-linux"
-version = "0.0.31"
-source = { virtual = "." }
+name = "ok-script-linux"
+version = "3.0.0"
+source = { editable = "ok" }
 dependencies = [
     { name = "adbutils" },
     { name = "certifi" },
@@ -663,11 +663,6 @@ dependencies = [
     { name = "six" },
     { name = "typing-extensions" },
     { name = "urllib3" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
 ]
 
 [package.metadata]
@@ -701,6 +696,22 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.16.0" },
     { name = "urllib3", specifier = ">=2.8.0" },
 ]
+
+[[package]]
+name = "ok-sp-linux"
+version = "0.0.37"
+source = { virtual = "." }
+dependencies = [
+    { name = "ok-script-linux" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "ok-script-linux", editable = "ok" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.1.1" }]
