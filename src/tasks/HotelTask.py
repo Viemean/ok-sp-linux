@@ -43,6 +43,8 @@ class HotelTask(CombatTask):
         self.default_config[hotel_special.CFG_FOUR_FLOOR] = False
         # 旅馆沿用专用的闪避开关和识别适配；普攻、格挡、闪避默认开启，开场锁敌默认关闭。
         self.default_config[combat.HOTEL_DODGE] = True
+        self.default_config[combat.HOTEL_ASSIST] = ['2']
+        self.config_type[combat.HOTEL_ASSIST] = {'type': 'multi_selection', 'options': ['2', '3', '4']}
         self.default_config[hotel_strategy.CFG_SMART_CARDS] = True
         self.default_config[combat.OPTIONAL['parry']] = True
         self.default_config['总超时（秒）'] = 1800
@@ -62,7 +64,7 @@ class HotelTask(CombatTask):
              hotel_roster.CFG_LINEUP, hotel_roster.CFG_ELEMENT, hotel_roster.CFG_STYLE,
              hotel_roster.CFG_AUTO_REGISTER, hotel_strategy.CFG_SMART_CARDS, hotel_policy.TRACK,
              hotel_policy.WISHLIST, combat.ATTACK, combat.LOCK_ONCE, combat.OPTIONAL['parry'],
-             combat.HOTEL_DODGE, TIMEOUT],
+             combat.HOTEL_DODGE, combat.HOTEL_ASSIST, TIMEOUT],
             descriptions={
                 **combat.DESCRIPTIONS,
                 hotel_difficulty.MODE: '按登记页已解锁的档位选择。',
@@ -78,6 +80,7 @@ class HotelTask(CombatTask):
                 hotel_policy.TRACK: '输出优先时按此流派匹配。',
                 hotel_policy.WISHLIST: '逗号分隔，优先于流派和通用策略。',
                 combat.HOTEL_DODGE: '核对战斗中的中央 Shift 和闪避提示。',
+                combat.HOTEL_ASSIST: '满能量亮起时按哪些助战键（默认 2，可多选，清空则关闭）。',
             },
             tips={
                 **combat.TIPS, **moved,
@@ -87,6 +90,7 @@ class HotelTask(CombatTask):
                 hotel_special.CFG_REWARD_MULT: '开启自动领取宝箱奖励时生效：单倍领取消耗 60 精力，双倍领取消耗 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层打完精英房（5/12）自动结束：开了领奖则领完再退，没开直接退出。',
                 combat.HOTEL_DODGE: combat.TIPS[combat.OPTIONAL['dodge']],
+                combat.HOTEL_ASSIST: '仅在旅馆战斗且中央圆盘出现罗马数字、对应槽位外环亮起时触发，让位于格挡和闪避；单槽冷却 1.5 秒。',
             })
 
     def describe(self, outcome, info, run):

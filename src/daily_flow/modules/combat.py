@@ -143,6 +143,71 @@ def center_parry(hit, alone=True):
 
 
 HOTEL_DODGE = 'Shift 闪避（时缓中央提示）'
+HOTEL_ASSIST = '助战技能槽位（满能量按）'
+ASSIST_GAP = 1.5
+ASSIST_ORB = (209, 895, 34)
+ASSIST_SLOTS = {'2': (120, 909), '3': (224, 985), '4': (297, 882)}
+_ASSIST_ROI = (50, 820, 380, 1060)  # (x0, y0, x1, y1) covering orb + slots 2/3/4
+_ASSIST_MASKS = None
+
+
+def parse_assist_slots(value) -> tuple[str, ...]:
+    """解析用户配置的助战槽位，仅保留 2/3/4，去重保序；空值表示关闭。"""
+    if isinstance(value, str):
+        items = value.replace('，', ',').split(',')
+    elif isinstance(value, (list, tuple, set)):
+        items = value
+    else:
+        return ()
+    out = []
+    for item in items:
+        s = str(item).strip()
+        if s in ASSIST_SLOTS and s not in out:
+            out.append(s)
+    return tuple(out)
+
+
+def _assist_masks():
+    global _ASSIST_MASKS
+    if _ASSIST_MASKS is not None:
+        return _ASSIST_MASKS
+    x0, y0, x1, y1 = _ASSIST_ROI
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    ox, oy, orad = ASSIST_ORB
+    orb = np.hypot(xx - ox, yy - oy) <= orad
+    slots = {}
+    for k, (cx, cy) in ASSIST_SLOTS.items():
+        dx, dy = xx - cx, yy - cy
+        dist = np.hypot(dx, dy)
+        ang = np.degrees(np.arctan2(dy, dx))
+        rim = (dist >= 31) & (dist <= 38) & ~((ang >= -65) & (ang <= 65)) & ~((ang >= 105) & (ang <= 165))
+        halo = (dist >= 40) & (dist <= 52) & ~((ang >= 105) & (ang <= 165))
+        slots[k] = (rim, halo)
+    _ASSIST_MASKS = (orb, slots)
+    return _ASSIST_MASKS
+
+
+def ready_assists(frame, slots=('2',)) -> tuple[str, ...]:
+    """识别 1920×1080 画面左下角就绪的助战槽位（中央罗马数字 I/II + 外环火焰梯度）。"""
+    wanted = parse_assist_slots(slots)
+    if not wanted or frame is None or getattr(frame, 'shape', ())[:2] != (1080, 1920):
+        return ()
+    import cv2
+    x0, y0, x1, y1 = _ASSIST_ROI
+    roi = frame[y0:y1, x0:x1, :3]
+    orb, masks = _assist_masks()
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    if int(((hsv[:, :, 2] >= 215) & (hsv[:, :, 1] <= 60) & orb).sum()) < 80:
+        return ()
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    mag = np.hypot(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3),
+                   cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    ready = []
+    for k in wanted:
+        rim, halo = masks[k]
+        if float(mag[rim].mean()) >= 180 and float(mag[halo].mean()) >= 50:
+            ready.append(k)
+    return tuple(ready)
 
 
 def hotel_center_dodge(frame, task):
@@ -512,7 +577,8 @@ TIPS = {
     '技能 E': '识别到技能亮起时按一次 E，不核验释放结果。',
 }
 KEYS = {'lock': ('middle', .05), 'finish': ('f', .05), 'parry': ('right', .045), 'dodge': ('shift', .045), 'ultimate_ready': ('q', .05),
-        'skill_ready': ('e', .05), 'attack': ('left', .10)}
+        'skill_ready': ('e', .05), 'attack': ('left', .10),
+        'assist_2': ('2', .05), 'assist_3': ('3', .05), 'assist_4': ('4', .05)}
 
 
 def prompt_regions(features, config):
@@ -1006,6 +1072,8 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
     total = 0
     parries = dodges = finishes = 0
     shown_prompts = dict(decision.segments)
+    assist_prev = ()
+    assist_after = {}
     attacks = held_frames = 0
     lost = False
     cleared = 0
@@ -1178,6 +1246,19 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                 elif now - last_pair > HOTEL_HUD_SECONDS:
                     return HOTEL_HUD_TIMEOUT
             action = decision.next_action(state, options, now)
+            assist_slots = parse_assist_slots(options.get(HOTEL_ASSIST)) if hotel else ()
+            if assist_slots and state['page'] == 'combat':
+                assist_now = ready_assists(frame, assist_slots)
+                if (action in (None, 'attack') and now >= decision.until
+                        and not state.get('parry') and not state.get('dodge')):
+                    chosen = next((k for k in assist_now if k in assist_prev and now >= assist_after.get(k, 0)), None)
+                    if chosen is not None:
+                        assist_after[chosen] = now + ASSIST_GAP
+                        decision.until = now + .16
+                        action = f'assist_{chosen}'
+                assist_prev = assist_now
+            else:
+                assist_prev = ()
             for flag, label in (('parry', '化解提示段数'), ('dodge', '闪避提示段数')):
                 if decision.segments[flag] != shown_prompts[flag]:
                     shown_prompts[flag] = decision.segments[flag]
@@ -1280,7 +1361,8 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                         task.info_set('F 追击次数', finishes)
                 if action != 'attack' or (total == 1 and started):
                     task.info_set('上次操作意图', {'lock': '中键锁敌', 'finish': 'F 追击', 'attack': '左键普攻', 'parry': '右键格挡', 'dodge': 'Shift 闪避',
-                                             'ultimate_ready': '大招 Q', 'skill_ready': '技能 E'}[action])
+                                             'ultimate_ready': '大招 Q', 'skill_ready': '技能 E',
+                                             'assist_2': '助战 2', 'assist_3': '助战 3', 'assist_4': '助战 4'}[action])
             report = evidence.report()
             if report != last_report:
                 last_report = report
