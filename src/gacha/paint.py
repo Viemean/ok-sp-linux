@@ -17,6 +17,7 @@ STAMPS = {'歪': ('#c74c46', '#ff958d'), '满': ('#942b3e', '#ffadba')}
 TRACK = ('#121e3264', '#1affffff')  # 半透明，压在选中和悬停的底色上也看得见
 SPENT = ('#a4abba', '#6c7182')  # 超级保底里，前面歪掉的那些抽数
 FIVE = ('#9a6a12', '#f4d49c')  # 五星的金色，名字和 UP 标签都用它
+FOUR = ('#6e43a8', '#c3a2ff')  # 四星的紫色
 LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
 CENTER = Qt.AlignmentFlag.AlignCenter

@@ -141,7 +141,7 @@ class GachaPageTests(unittest.TestCase):
         page = self.page()
         self.assertEqual((page.uid, self.cards(page)), ('2', ['限定角色', '限定武器']))
         page.order.set_current('time')
-        self.assertEqual(self.cards(page), ['最近出金'])
+        self.assertEqual(self.cards(page), ['最近出货'])
         times = [gold.time for _, gold in page.records._arrange(page.records.width())[1][0][2]]
         self.assertEqual((len(times), times), (4, sorted(times, reverse=True)))
         page.pools.pick('3001')

@@ -796,6 +796,22 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(gold_bands['丁'], ('递增区间 66–79 · UP 0.4%→14.4%', True))
         self.assertEqual(gold_bands['戊'], ('递增区间 66–79 · 5★ 0.8%→35.8%', True))
 
+    def test_four_star_up_flags_preserved(self):
+        pulls = [
+            {'pool': '2001', 'name': '法索', 'time': '2026-12-20 10:00:00', 'star': 4, 'up': True},
+            {'pool': '2001', 'name': '阿芙', 'time': '2026-12-20 10:00:01', 'star': 4, 'up': False},
+            {'pool': '1001', 'name': '蓝舌', 'time': '2026-12-20 10:00:02', 'star': 4, 'up': True},
+            {'pool': '3001', 'name': '假真心之谜', 'time': '2026-12-20 10:00:03', 'star': 4, 'up': True},
+        ]
+        summary = summarize(pulls)
+        self.assertEqual(summary.golds, [])
+        self.assertEqual([(f.pool.id, f.name, f.up, f.star, f.pulls) for f in summary.fours], [
+            ('3001', '假真心之谜', True, 4, 1),
+            ('1001', '蓝舌', False, 4, 1),
+            ('2001', '阿芙', False, 4, 1),
+            ('2001', '法索', True, 4, 1),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

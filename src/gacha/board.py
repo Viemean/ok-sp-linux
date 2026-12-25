@@ -10,7 +10,8 @@ from ok.ui.qt.kit import Label
 from ok.ui.qt.kit.popover import Popover
 from ok.ui.qt.kit.theme import theme
 from src.gacha.paint import (
-    BARS, BOLD, CENTER, DIGITS, FIVE, RIGHT, TRACK, Painted, bar, day, filled_bar, paint, soft, stamp, up_mark, write)
+    BARS, BOLD, CENTER, DIGITS, FIVE, FOUR, RIGHT, TRACK, Painted, bar, day, filled_bar, paint, soft, stamp, up_mark,
+    write)
 from src.gacha.stats import Pool, PoolStats, short, tone
 
 GAP = 14
@@ -217,8 +218,9 @@ class Pools(Painted):
         bar(painter, QRectF(rect.x(), rect.y()+37, rect.width(), 6), at/stats.pool.hard, color, self.shown)
         write(painter, QRectF(rect.x(), rect.y()+49, rect.width(), 18), stats.status, 12, 'text_secondary')
         band, hot = stats.rate_band
-        write(painter, QRectF(rect.x(), rect.y()+68, rect.width(), 18), band, 11,
-              'accent' if hot else 'text_tertiary')
+        if band:
+            write(painter, QRectF(rect.x(), rect.y()+68, rect.width(), 18), band, 11,
+                  'accent' if hot else 'text_tertiary')
 
     def _at(self, point):
         return next((key for key, rect, _ in self.cells() if rect.contains(point)), None) if self.summary else None
@@ -251,6 +253,8 @@ class Pools(Painted):
 def progress(stats):
     """本池抽了多少，离上次五星多远。"""
     words = [f'本池 {stats.total} 抽', f'距上次五星 {stats.since} 抽']
+    if stats.total and stats.pool.id != '4001':
+        words.append(f'4★ 保底 {stats.pity4}/10')
     if stats.pool.id == '1001' and 0 < stats.total < 200:
         words.append(f'启幕自荐 {stats.total}/200')
     return ' · '.join(words)
@@ -262,7 +266,7 @@ class Records(Painted):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.summary, self.only, self.cards, self.by_time = None, '', False, False
+        self.summary, self.only, self.cards, self.by_time, self.rarity = None, '', False, False, 'all'
         self._placed, self._hover, self.detail = (0, [], 0), None, None
         self._anchor = QWidget(self)  # 不显示，只用来告诉详情该弹在哪
         self._anchor.hide()
@@ -271,15 +275,24 @@ class Records(Painted):
         self.setSizePolicy(policy)
         self.setMouseTracking(True)
 
-    def fill(self, summary=None, only=None, cards=None, by_time=None):
+    def fill(self, summary=None, only=None, cards=None, by_time=None, rarity=None):
         self.summary = summary or self.summary
         self.only = self.only if only is None else only
         self.cards = self.cards if cards is None else cards
         self.by_time = self.by_time if by_time is None else by_time
+        self.rarity = self.rarity if rarity is None else rarity
         self._placed, self._hover = (0, [], 0), None
         self.close_detail()
         self.updateGeometry()
         self.play()
+
+    def _visible_entries(self, stats):
+        items = []
+        if self.rarity in ('all', '5'):
+            items.extend(stats.golds)
+        if self.rarity in ('all', '4'):
+            items.extend(stats.fours)
+        return sorted(items, key=lambda entry: (entry.time, entry.index), reverse=True)
 
     # 排位置 --------------------------------------------------------------
     def hasHeightForWidth(self):
@@ -298,9 +311,10 @@ class Records(Painted):
         """(宽, [(卡片, 统计, [(位置, 五星)])], 总高)。几张卡片并排时，下一张接在最短的那列。"""
         if self._placed[0] == width or not self.summary:
             return self._placed
-        pools = [stats for stats in self.summary.pools if (stats.pool.id == self.only if self.only else stats.golds)]
+        pools = [stats for stats in self.summary.pools
+                 if (stats.pool.id == self.only if self.only else self._visible_entries(stats))]
         if self.by_time and pools and not self.only:
-            pools = [PoolStats(Pool('', '最近出金', 0), 0, self.summary.golds, 0, 0, 0)]
+            pools = [PoolStats(Pool('', '最近出货', 0), 0, self.summary.golds, 0, 0, 0, self.summary.fours)]
         columns = max(1, min(len(pools), 3, (width+GAP)//(400+GAP)))
         wide, bottoms, found = (width-GAP*(columns-1))/columns, [0.]*columns, []
         head = self.HEAD+22*bool(self.only)  # 只看一个卡池时多写一行保底情况
@@ -314,26 +328,29 @@ class Records(Painted):
         return self._placed
 
     def _items(self, stats, area):
-        """一张卡片里每个五星的位置，和最下面的边。"""
-        if not stats.golds:
+        """一张卡片里每个条目（五星/四星）的位置，和最下面的边。"""
+        entries = self._visible_entries(stats)
+        if not entries:
             return [], area.y()+30*bool(stats.total)
         if self.cards:
             across, tall = int((area.width()+8)//(116+8)), 84
             wide = (area.width()+8)/across
-            return ([(QRectF(area.x()+i % across*wide, area.y()+i//across*(tall+8), wide-8, tall), gold)
-                     for i, gold in enumerate(stats.golds)], area.y()+math.ceil(len(stats.golds)/across)*(tall+8)-4)
+            return ([(QRectF(area.x()+i % across*wide, area.y()+i//across*(tall+8), wide-8, tall), entry)
+                     for i, entry in enumerate(entries)], area.y()+math.ceil(len(entries)/across)*(tall+8)-4)
         across = max(1, int((area.width()+28)//(360+28)))
         wide, top, items = (area.width()+28)/across-28, area.y(), []
-        for i in range(0, len(stats.golds), across):
-            line = stats.golds[i:i+across]
-            tall = max(self._tall(gold)+20*(len(gold.cycle) > 1) for gold in line)
-            items += [(QRectF(area.x()+k*(wide+28), top, wide, tall), gold) for k, gold in enumerate(line)]
+        for i in range(0, len(entries), across):
+            line = entries[i:i+across]
+            tall = max(self._tall(entry)+(20 if entry.star == 5 and len(entry.cycle) > 1 else 0) for entry in line)
+            items += [(QRectF(area.x()+k*(wide+28), top, wide, tall), entry) for k, entry in enumerate(line)]
             top += tall+4
         return items, top
 
-    def _tall(self, gold):
-        """一行多高：武器没有长条，矮一点；和角色混排时一样高，才对得齐。"""
-        return 40 if gold.pool.weapon and (self.only or not self.by_time) else 56
+    def _tall(self, entry):
+        """一行多高：四星紧凑且无长条，五星保留主视觉呼吸空间。"""
+        if entry.star == 4:
+            return 30
+        return 42 if entry.pool.weapon and (self.only or not self.by_time) else 60
 
     # 画 ------------------------------------------------------------------
     def paintEvent(self, event):
@@ -344,7 +361,8 @@ class Records(Painted):
         cards = self._arrange(self.width())[1]
         if not cards:
             self._card(painter, QRectF(self.rect()))
-            write(painter, QRectF(self.rect()).adjusted(self.SIDE, 0, 0, 0), '还没有五星记录', color='text_tertiary')
+            empty = '还没有四星记录' if self.rarity == '4' else '还没有五星记录'
+            write(painter, QRectF(self.rect()).adjusted(self.SIDE, 0, 0, 0), empty, color='text_tertiary')
         for card, stats, items in cards:
             if not card.adjusted(0, -12, 0, 12).intersects(QRectF(event.rect())):
                 continue
@@ -364,16 +382,19 @@ class Records(Painted):
         line = QRectF(card.x()+self.SIDE, card.y()+12, card.width()-2*self.SIDE, 26)
         used = write(painter, line, stats.pool.name, 15, weight=BOLD)
         words = [f'{stats.total} 抽'] if stats.total and not self.only else []
-        if stats.golds:
+        if stats.golds and self.rarity != '4':
             words.append(f'五星 {len(stats.golds)} 个')
             if stats.total:
                 words.append(f'平均 {short(stats.average)} 抽出金')
+        if stats.fours and self.rarity != '5':
+            four_up = sum(1 for item in stats.fours if item.up)
+            words.append(f'四星 {len(stats.fours)} 个' + (f'（UP {four_up}）' if stats.pool.limited and four_up else ''))
         write(painter, line.adjusted(used+10, 1, 0, 1), ' · '.join(words), 12, 'text_secondary')
         if self.only:
             words = stats.status+(f' · {progress(stats)}' if stats.total else '')
             write(painter, line.translated(0, 23), words, 12, 'text_secondary')
-        if stats.total and not stats.golds:
-            write(painter, line.translated(0, 50), '这个池还没有五星记录', color='text_tertiary')
+        if stats.total and not self._visible_entries(stats):
+            write(painter, line.translated(0, 50), '这个池还没有对应星级的记录', color='text_tertiary')
 
     def _gold(self, painter, rect, gold, grown):
         if self.cards:
@@ -383,6 +404,23 @@ class Records(Painted):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(paint('control_hover'))
             painter.drawRoundedRect(rect.adjusted(-8, 0, 8, 0), 10, 10)
+        if gold.star == 4:
+            line = QRectF(rect.x(), rect.y(), rect.width(), self._tall(gold))
+            number = line.adjusted(0, 0, -34, 0)
+            if gold.pulls:
+                unit = write(painter, number.translated(0, 1), ' 抽', 12, 'text_tertiary', align=RIGHT)
+                write(painter, number.adjusted(0, 0, -unit, 0), str(gold.pulls), 13, FOUR, BOLD, RIGHT)
+            else:
+                tag = '4★ 武器' if gold.pool.weapon else '4★'
+                write(painter, number, tag, 11, 'text_tertiary', align=RIGHT)
+            time_rect = QRectF(number.right()-202, line.center().y()-10, 140, 20)
+            stamp_text = f'{day(gold.time)} {gold.time[11:19]}'
+            write(painter, time_rect, stamp_text, 11, 'text_tertiary', align=RIGHT)
+            text = QRectF(line.x(), line.center().y()-10, time_rect.x()-line.x()-8, 20)
+            used = write(painter, text, gold.name, color=FOUR, weight=BOLD)+8
+            if gold.up:
+                up_mark(painter, text.x()+used, text.center().y())
+            return
         weapon = gold.pool.weapon
         line = QRectF(rect.x(), rect.y(), rect.width(), self._tall(gold))
         stamp(painter, QPointF(line.right()-12, line.center().y()), gold)
@@ -391,13 +429,16 @@ class Records(Painted):
         shown = gold.shown_pulls
         color = DIGITS['full'] if gold.full else 'text' if weapon else DIGITS[gold.pity_tone]
         write(painter, number.adjusted(0, 0, -unit, 0), str(shown), 17, color, BOLD, RIGHT)
-        text = QRectF(line.x(), line.center().y()-(10 if weapon else 21), number.right()-line.x()-64, 20)
+        row_y = line.center().y()-(10 if weapon else 21)
+        time_rect = QRectF(number.right()-202, row_y, 140, 20)
+        stamp_text = f'{day(gold.time)} {gold.time[11:19]}'
+        write(painter, time_rect, stamp_text, 11, 'text_tertiary', align=RIGHT)
+        text = QRectF(line.x(), row_y, time_rect.x()-line.x()-8, 20)
         used = write(painter, text, gold.name, color=FIVE, weight=BOLD)+8
         if gold.up:
-            used += up_mark(painter, text.x()+used, text.center().y())+8
-        write(painter, text.adjusted(used, 0, 0, 0), day(gold.time), 12, 'text_tertiary')
+            up_mark(painter, text.x()+used, text.center().y())
         if not weapon:
-            slot = QRectF(text.x(), line.y()+33, text.width(), 9)
+            slot = QRectF(text.x(), line.y()+35, number.right()-text.x()-64, 9)
             if gold.full:
                 filled_bar(painter, slot, gold, grown)
             else:
@@ -419,6 +460,18 @@ class Records(Painted):
         painter.setBrush(paint('control_hover' if gold is self._hover else 'surface_alt'))
         painter.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), 10, 10)
         line = QRectF(rect.x()+10, rect.y()+9, rect.width()-20, 20)
+        if gold.star == 4:
+            write(painter, line, gold.name, color=FOUR, weight=BOLD)
+            write(painter, line.translated(0, 19), day(gold.time), 11, 'text_tertiary')
+            bottom = line.translated(0, 45)
+            if gold.pulls:
+                used = write(painter, bottom, str(gold.pulls), 16, FOUR, BOLD)
+                write(painter, bottom.adjusted(used+4, 2, 0, 2), '抽', 11, 'text_secondary')
+            else:
+                write(painter, bottom, '4★ 武器' if gold.pool.weapon else '4★ 角色', 12, 'text_secondary')
+            if gold.up:
+                up_mark(painter, line.right()-24, bottom.center().y()+1)
+            return
         write(painter, line, gold.name, color=FIVE, weight=BOLD)
         write(painter, line.translated(0, 19), day(gold.time), 11, 'text_tertiary')
         count = line.translated(0, 45)
@@ -478,6 +531,15 @@ class Detail(Popover):
         first = QHBoxLayout()
         first.setSpacing(8)
         name = Label(gold.name, 'subtitle')
+        if gold.star == 4:
+            name.setStyleSheet(f'color: {paint(FOUR).name()}')
+            first.addWidget(name, 1)
+            label = f'{gold.pulls} 抽' if gold.pulls else ('4★ 武器' if gold.pool.weapon else '4★ 角色')
+            first.addWidget(Label(label, 'secondary'))
+            words.addLayout(first)
+            words.addWidget(Label(gold.pool.name+' · UP'*gold.up, 'secondary'))
+            words.addWidget(Label(f'{day(gold.time)} {gold.time[11:19]}', 'secondary'))
+            return
         name.setStyleSheet(f'color: {paint(FIVE).name()}')
         first.addWidget(name, 1)
         number = Label(f'{gold.shown_pulls} 抽', 'subtitle')
@@ -489,7 +551,7 @@ class Detail(Popover):
             first.addWidget(Mark(gold))
         words.addLayout(first)
         words.addWidget(Label(gold.pool.name+' · UP'*gold.up, 'secondary'))
-        words.addWidget(Label(f'{day(gold.time)} {gold.time[11:16]}', 'secondary'))
+        words.addWidget(Label(f'{day(gold.time)} {gold.time[11:19]}', 'secondary'))
         band, hot = gold.band
         band_label = Label(f'出货区间：{band}', 'secondary')
         if hot:

@@ -61,6 +61,8 @@ class Gold:
     full: bool  # 超级保底：从上一个 UP 起正好抽满
     cycle: list = field(default_factory=list)  # 超级保底是由哪几个五星凑满的：[(名字, 抽数, 是否歪)]
     pity: int = 0  # 累计保底抽数：限定池歪了不重置
+    star: int = 5
+    index: int = 0  # 在原始从旧到新序列里的位置
 
     @property
     def shown_pulls(self):
@@ -80,6 +82,18 @@ class Gold:
 
 
 @dataclass
+class Four:
+    """一个四星（角色或武器）。"""
+    pool: Pool
+    name: str
+    time: str
+    up: bool
+    star: int = 4
+    index: int = 0
+    pulls: int = 0  # 距上一个四星或五星多少抽（10 抽保底）
+
+
+@dataclass
 class PoolStats:
     pool: Pool
     total: int
@@ -87,6 +101,8 @@ class PoolStats:
     pity: int  # 现在垫了多少；限定池歪了不清零
     since: int  # 距上次五星多少抽
     ups: int
+    fours: list = field(default_factory=list)  # 四星记录，从新到旧
+    pity4: int = 0  # 距上次四星或五星多少抽
 
     @property
     def ended(self):
@@ -113,7 +129,7 @@ class PoolStats:
     def rate_band(self):
         """当前垫抽所处的官方概率区间：(文案, 是否进入递增/保底区间)。"""
         if self.pool is FIRST:
-            return ('首演已抽满', False) if self.ended else ('50 抽内必得 5★', False)
+            return ('', False) if self.ended else ('50 抽内必得 5★', False)
         return pull_band(self.pool, self.pity+1)
 
 
@@ -125,6 +141,7 @@ class Summary:
     title: str
     note: str
     scores: list  # [(数值, 单位, 名称)]
+    fours: list = field(default_factory=list)  # 所有卡池的四星，从新到旧
 
 
 def tone(pulls, hard):
@@ -136,14 +153,16 @@ def tone(pulls, hard):
 def summarize(pulls):
     """pulls 从旧到新：{pool, name, time, star, up}。"""
     pools = [_pool(pool, [pull for pull in pulls if pull['pool'] == pool.id]) for pool in POOLS]
-    golds = sorted((gold for stats in pools for gold in stats.golds), key=lambda gold: gold.time, reverse=True)
+    golds = sorted((gold for stats in pools for gold in stats.golds), key=lambda gold: (gold.time, gold.index), reverse=True)
+    fours = sorted((four for stats in pools for four in stats.fours), key=lambda four: (four.time, four.index), reverse=True)
     role, weapon = pools[:2]
     got = len(role.golds)+len(weapon.golds)
     share = f'{floor(100*(role.ups+weapon.ups)/got+.5)}%' if got else '—'
     title, note = _luck([role, weapon])
     return Summary(len(pulls), pools, golds, title, note,
                    [(str(len(pulls)), '', '总抽数'), (share, '', '限定池 UP 占比'), (str(len(golds)), '', '五星数'),
-                    (short(role.per_up), '抽', '平均每个 UP 角色'), (short(weapon.per_up), '抽', '平均每把 UP 武器')])
+                    (short(role.per_up), '抽', '平均每个 UP 角色'), (short(weapon.per_up), '抽', '平均每把 UP 武器')],
+                   fours)
 
 
 def short(number):
@@ -154,20 +173,24 @@ def short(number):
 
 
 def _pool(pool, pulls):
-    golds, cycle, since, pity, ups = [], [], 0, 0, 0
-    for pull in pulls:
-        since, pity = since+1, pity+1
+    golds, fours, cycle, since, since4, pity, ups = [], [], [], 0, 0, 0, 0
+    for idx, pull in enumerate(pulls):
+        since, since4, pity = since+1, since4+1, pity+1
+        if pull['star'] == 4:
+            fours.append(Four(pool, pull['name'], pull['time'], bool(pool.limited and pull['up']), index=idx, pulls=since4))
+            since4 = 0
+            continue
         if pull['star'] != 5:
             continue
         up = pool.limited and pull['up']
         off = pool.limited and not up
         full = up and pity == pool.hard
         cycle.append((pull['name'], since, off))
-        golds.append(Gold(pool, pull['name'], pull['time'], since, up, off, full, cycle if full else [], pity))
-        since = 0
+        golds.append(Gold(pool, pull['name'], pull['time'], since, up, off, full, cycle if full else [], pity, index=idx))
+        since = since4 = 0
         if not off:
             ups, pity, cycle = ups+up, 0, []
-    return PoolStats(pool, len(pulls), golds[::-1], pity, since, ups)
+    return PoolStats(pool, len(pulls), golds[::-1], pity, since, ups, fours[::-1], since4)
 
 
 def _luck(limited):

@@ -133,10 +133,12 @@ class GachaPage(QWidget):
         lines.setContentsMargins(6, 2, 6, 4)
         lines.setSpacing(4)
         for text in (
-            '限时剧目（限定角色）：基础 5★ 0.8%（常驻 0.4% + UP 0.4%），综合 5★ 1.63% / UP 1.4%；第 66 抽起 UP 概率递增至第 99 抽 30%；至多 100 抽必出当期 UP。',
-            '限时独白（限定武器）：基础 5★ 0.8%（常驻 0.4% + UP 0.4%），综合 5★ 1.75% / UP 1.5%；第 66 抽起 UP 概率递增至第 79 抽 14.4%；至多 80 抽必出当期 UP。',
-            '固定剧目（常驻角色）：基础 5★ 0.8%，综合 1.8%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★；累计 200 抽可在「启幕自荐」自选 1 名（永久仅一次）。',
-            '固定独白（常驻武器）：基础 5★ 0.8%，综合 1.8%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★。',
+            '限时剧目（2001 / 2002，限定角色）：5★ 基础 0.80%（UP 0.40% + 常驻 0.40%），综合 5★ 1.63% / UP 1.40%；第 66 抽起 UP 概率递增至第 99 抽 30%；至多 100 抽必出当期 UP。',
+            '限时独白（3001 / 3002，限定动机）：5★ 基础 0.80%（UP 0.40% + 常驻 0.40%），综合 5★ 1.75% / UP 1.50%；第 66 抽起 UP 概率递增至第 79 抽 14.4%；至多 80 抽必出当期 UP。',
+            '固定剧目（1001，常驻角色）：5★ 基础 0.80%，综合 1.80%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★；累计 200 抽「启幕自荐」自选 1 名（永久仅一次）。',
+            '固定独白（1002，常驻动机）：5★ 基础 0.80%，综合 1.80%；第 66 抽起递增至第 79 抽 35.8%；至多 80 抽必得 5★。',
+            '4★ / 3★：4★ 基础 6.00%，综合 12.00%，至多 10 抽必出 4★ 或以上（限定池 50% UP，至多 20 抽必出 UP 4★）；3★ 基础 93.20%。',
+            '副产物兑换：12 思维碎片 = 1 抽（不限购）；60 思维沙砾 = 1 抽（各弹种每月限购 5 张，共 15 抽 / 月）。',
         ):
             lines.addWidget(Label(text, 'secondary', word_wrap=True))
         self.rules_body.hide()
@@ -184,6 +186,12 @@ class GachaPage(QWidget):
         inside = QVBoxLayout(self.pool_card)
         inside.setContentsMargins(8, 8, 8, 8)
         inside.addWidget(self.pools)
+        self.rarity = TabStrip()
+        self.rarity.add_tab('all', '全部')
+        self.rarity.add_tab('5', '仅五星')
+        self.rarity.add_tab('4', '仅四星')
+        self.rarity.set_current('all')
+        self.rarity.current_changed.connect(lambda key: self.records.fill(rarity=key))
         self.order = TabStrip()
         self.order.add_tab('pool', '按卡池')
         self.order.add_tab('time', '按时间')
@@ -195,7 +203,8 @@ class GachaPage(QWidget):
         self.look.set_current('list')
         self.look.current_changed.connect(lambda key: self.records.fill(cards=key == 'cards'))
         head = QHBoxLayout()
-        head.addWidget(Label('出金记录', 'subtitle'), 1)
+        head.addWidget(Label('出货记录', 'subtitle'), 1)
+        head.addWidget(self.rarity)
         head.addWidget(self.order)
         head.addWidget(self.look)
         right = QVBoxLayout()
