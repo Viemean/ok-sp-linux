@@ -213,6 +213,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     shop_wait = False
     approaches = {}   # (房间, 走向什么) → 走了几趟
     supplied = False  # 这间补给房已经回过血、买过东西
+    pending_raw_names = None
     owned = set()     # 本局选中的牌名
     reward_misses = 0
     reward_done = False
@@ -799,6 +800,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
         if run.observe(raw) or battle == 'on' and raw is None and run.enter_next():
             room = run.room
             walked_in = bool(before)
+            pending_raw_names = None
             card_teleporting = card_left_todo = False
             wagon_entering = wagon_left_prompt = False
             entry_sent.clear()
@@ -1437,12 +1439,21 @@ def run_hotel(task, native, lease, journal, receipt=None):
                        f'已点击退房结算页退出，住宿激励已领取 {len(receipt.claimed)} 次，未重新挑战。')
                       + (receipt.short and receipt.short+'。'))
                 continue
+            def _raw_card_names(frame, kind):
+                titles = hotel_cards.card_names(frame, task, kind)
+                if (titles and len(titles) == 3
+                        and all(isinstance(s, str) and len(s.strip()) >= 2 for s in titles)
+                        and len({s.strip() for s in titles}) == 3):
+                    return tuple(s.strip() for s in titles)
+                return None
+
             if card_action:
                 if not repeated:
                     retries.pop(label, None)
                 if label.startswith('选择'):
                     run.pending_card = label[2:], target[0]
                     run.pending_names = group_names
+                    pending_raw_names = None if (not buff_kind or group_names) else _raw_card_names(current, buff_kind)
                     run.pending_choice = getattr(task, '_hotel_last_choice', None)
                     columns = (tuple(x for x, _ in hotel_special.SOUVENIR_CENTERS)
                                if label == '选择纪念品' else hotel_cards.CLICK_X)
@@ -1450,7 +1461,9 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 elif not repeated:
                     confirming = label
                     if buff_kind:
-                        run.buff_groups.setdefault(buff_kind, []).append(group_names or run.pending_names)
+                        recorded = group_names or run.pending_names or _raw_card_names(current, buff_kind) or pending_raw_names
+                        run.buff_groups.setdefault(buff_kind, []).append(recorded)
+                    pending_raw_names = None
                     # 只用已成功执行的选择，不用中间 OCR 过渡帧留下的候选。
                     task._hotel_last_choice = run.pending_choice
                     owned.update(run.pending_choice[2:] if run.pending_choice else ())

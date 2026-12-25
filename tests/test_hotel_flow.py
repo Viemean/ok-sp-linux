@@ -468,6 +468,24 @@ class HotelFlowTests(unittest.TestCase):
             scene(k) for k in ('l','lc','lc','unknown','l','lc','l2','lc2','l2','lc2','paid')])
         self.assertEqual(act, ['f']+['2','f']*2)
 
+    def test_second_buff_group_not_blocked_when_first_group_has_unknown_catalog_card(self):
+        raw_one = ('未知新卡甲', '未知新卡乙', '未知新卡丙')
+        raw_two = ('地窖新酒', '锋利的兵刃', '须臾繁华')
+        raw_seq = iter([raw_one, raw_one, raw_one, raw_two, raw_two])
+        scenes = [scene('start', (5, 12), 'I')] + [
+            scene(k) for k in ('l', 'lc', 'lc', 'unknown', 'l', 'lc', 'l2', 'lc2', 'l2', 'lc2', 'paid')
+        ]
+        orig_group = hotel.hotel_cards.group_names
+
+        def fake_group(frame, task, kind):
+            names = orig_group(frame, task, kind)
+            return None if names == ('甲', '乙', '丙') else names
+
+        with patch.object(hotel.hotel_cards, 'group_names', side_effect=fake_group), \
+                patch.object(hotel.hotel_cards, 'card_names', side_effect=lambda *_a: next(raw_seq, raw_two)):
+            _, act = self.simulate(scenes)
+        self.assertEqual(act, ['f'] + ['2', 'f'] * 2)
+
     def test_todo_entry_coordinates_allow_jitter_but_not_another_target(self):
         for label in ('打开待办事项', '切换希尔伯特旅馆页签', '点击希尔伯特旅馆卡片'):
             def item(x, y, name=label):
