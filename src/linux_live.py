@@ -9,7 +9,6 @@ from pathlib import Path
 import threading
 import time
 
-from ok.util.logger import Logger
 import psutil
 
 from src.config import GAME_EXE
@@ -18,7 +17,12 @@ from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
 from src.estate_run import BONUS, ESC, INCOME, button
 from src.resolution import client_point, supported_size
 
-logger = Logger.get_logger(__name__)
+try:
+    from ok.util.logger import Logger
+    logger = Logger.get_logger(__name__)
+except ImportError:
+    import logging
+    logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
