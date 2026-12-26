@@ -1,12 +1,14 @@
 """独立活动任务。付费领奖均需用户开启并设置行程上限。"""
-from contextlib import ExitStack
-from time import monotonic, sleep
+from time import monotonic
 
+from src.daily_flow import reward_budget
 from src.daily_flow.actions import check_task_runtime
+from src.daily_flow.activity_catalog import ACTIVITIES
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
+from src.daily_flow.key_vision import hud_key
 from src.daily_flow.modules import vine_rules
-from src.daily_flow.modules.training_reward_vision import hud_key
+from src.daily_flow.modules.vine_wait import HandWait, VINE_WAIT_SECONDS
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.window_retry import RetryExhausted, WindowRetry, WindowTemporarilyBlocked
 from src.resolution import normalize_frame, supported_size
@@ -27,26 +29,7 @@ AREAS = {
              'loss_summary': [(936,986,985,1022)],
              'hand': [(576,672,621,711),(1099,672,1143,711)],
              'shop': [(1175,942,1248,996)]},
-    'riding': {'setup': [(1421,905,1605,1001)], 'score': [(935,1001,990,1040)]},
 }
-
-# 红藤出牌或弃牌后的新手牌等待阶段（#78）。只记阶段名和复核次数，不记 OCR 或牌面。
-VINE_REDEAL_PHASES = {'count': '手牌数量未确认', 'counters': '剩余次数未确认',
-                      'second_frame': '等待第二帧确认', 'transition': '过场'}
-# 首份有效新手牌读数出现后，等第二张独立新帧的固定时长。只从首次候选起算，不重置、不叠加，
-# 仍受任务总超时、失焦和接管约束。
-VINE_SECOND_FRAME_SECONDS = 2.0
-# 新手牌确认的总期限（自提交起算，窗口遮挡只顺延暂停时长）。超过后不接受新手牌、不再点击，
-# 不论当帧是否识别成功。
-VINE_REDEAL_DEADLINE = 18 + VINE_SECOND_FRAME_SECONDS
-# 出牌或弃牌后的原等待（#65）。18 秒时牌桌仍收起（不是已见新手牌只差数字或第二帧），
-# 追加 3 轮、每轮 4 秒的只读复核，自提交起封顶 30 秒；此时新手牌确认也以 30 秒为总期限，
-# 不再叠加 #78 的 2 秒第二帧窗口。每次提交只延长一次，不随阶段切换重置；只在 20 秒内、
-# 且提交后从未见到新手牌证据（只差按钮数字或第二帧）时才延长，不能重开 #78 已到期的期限。
-VINE_WAIT_SECONDS = 18
-VINE_EXTRA_ROUNDS = 3
-VINE_EXTRA_ROUND_SECONDS = 4.0
-VINE_WAIT_CAP = VINE_WAIT_SECONDS + VINE_EXTRA_ROUNDS * VINE_EXTRA_ROUND_SECONDS
 
 # 牌局停滞上限（#178）：这么久没有已核实的进展就停止，与任务总超时分开计。只有新手牌或回合胜利回执、
 # 购物或领奖核验、新回合首手、切角色核实才清零；点击、换页和画面变化都不算。
@@ -94,7 +77,7 @@ VINE_ENTRY_PAGES = {'challenge': '角色页', 'stage': '关卡页'}
 def _vine_step(pending_hand, last_click, starting, advancing, shopping):
     """停止说明里的当前步骤。只写固定名称，不含牌面、分数或识别文字。"""
     if pending_hand is not None:
-        return '等待计分与新手牌' if pending_hand[0] == 'plays' else '等待弃牌后的新手牌'
+        return '等待计分与新手牌' if pending_hand.counter == 'plays' else '等待弃牌后的新手牌'
     if shopping and (last_click is None or last_click[0] == 'round_win'):
         return '局内商店'
     if last_click is None:
@@ -131,7 +114,7 @@ def point_allowed(mode, page, point):
     if mode == 'vine' and page == 'hand' and y in (780, 938, 965):
         from src.daily_flow.modules.vine_recog import card_center_x
         return any(x == card_center_x(n,i) for n in vine_rules.LIVE_HAND_COUNTS for i in range(n))
-    return any(l <= x < r and t <= y < b for l,t,r,b in AREAS[mode].get(page, ()))
+    return any(l <= x < r and t <= y < b for l,t,r,b in AREAS.get(mode, {}).get(page, ()))
 
 
 def continuation(result, advance, repeats, marked_last):
@@ -164,8 +147,7 @@ def result_route(state, mode, hit, advance, repeats, marked_last):
 
 def run_activity(task, native, lease, journal, mode, player_cls, templates):
     try:
-        with ExitStack() as controls:
-            return _play(task, native, lease, journal, mode, player_cls, templates, controls)
+        return _play(task, native, lease, journal, mode, player_cls, templates)
     except VineStop as stop:
         # 只接住这两种停止，此时按键已释放。提交结果不明等其他异常照常抛出。
         if stop.unsettled:
@@ -178,8 +160,8 @@ def run_activity(task, native, lease, journal, mode, player_cls, templates):
         return str(stop)
 
 
-def _play(task, native, lease, journal, mode, player_cls, templates, controls):
-    from src.daily_flow.modules import activity_nav
+def _play(task, native, lease, journal, mode, player_cls, templates):
+    activity = ACTIVITIES[mode]
     idle_clear = mode == 'coffee' and getattr(task, 'idle_clear', False) is True
     started = monotonic()
     time_limit = int(task.config['总超时（秒）'])
@@ -194,11 +176,16 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
         idle_mode = task.config.get('消耗模式', '全部')
         repeats, marked_last, advance = 0, False, False
     else:
+        if mode == 'vine' and (type(task.config.get('末关额外次数')) is not int
+                               or not 0 <= task.config['末关额外次数'] <= 30):
+            return '末关额外次数须为 0 到 30 的整数'
         repeats = int(task.config['末关额外次数'])
         marked_last = task.config['当前关为末关'] is True
         advance = task.config['通关后进入下一关'] is True
         claim_all = task.config.get('刷到空闲行程用完') is True
-    count = idle_limit(task.config) if idle_clear else raw_count
+    count = authorized = idle_limit(task.config) if idle_clear else raw_count
+    if mode == 'vine':
+        task.vine_free = task.vine_claimed = ''     # 共享额度或预留用完的原因（不为空时按领取次数 0 处理），那时已领多少
     if idle_clear and not count:
         return '速清消耗模式或部分领取次数无效'
     max_count = getattr(task, 'max_claims', 10) if idle_clear else 10
@@ -216,17 +203,15 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
         retry_delay = 2
     retried = 0
     if claim_all:
-        from src.daily_flow.modules import coffee_reward, vine_reward, riding_reward
-        reward = {'coffee': coffee_reward, 'vine': vine_reward, 'riding': riding_reward}[mode]
-        count = 300 // reward.COST
+        reward = activity.load_reward()
+        count = authorized = 300 // reward.COST
         task.info_set('本轮行程上限', count * reward.COST)
     elif type(count) is not int or not 0 <= count <= max_count:
         if idle_clear:
             return f'领取次数须为 0 到 {max_count} 的整数'
         return '领取次数须为 0 到 10 的整数'
     elif count:
-        from src.daily_flow.modules import coffee_reward, vine_reward, riding_reward
-        reward = {'coffee': coffee_reward, 'vine': vine_reward, 'riding': riding_reward}[mode]
+        reward = activity.load_reward()
         task.info_set('本轮行程上限', count * reward.COST)
     reward_checked = False
     entered_coffee = False
@@ -236,13 +221,16 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return '旧版其他营业模式的领奖设置未迁移；请先把领取次数设为 0'
         if not idle_clear and (type(task.config['末关额外次数']) is not int or not 0 <= repeats <= 30):
             return '末关额外次数须为 0 到 30 的整数'
-    race = None
-    accelerating = False
-    raced = False
     result_before = None
-    spent = completed = 0
+    spent = completed = unread_claims = 0
+
+    def claimed():
+        """已核验的份数或笔数。红藤有几笔只核验了行程、没读到道具数量时一并写明（#230）。"""
+        return f'{completed}/{authorized}' + (f'，其中 {unread_claims} 笔道具数量未读清' if unread_claims else '')
+
     idle_finished = False
     idle_after_energy = None
+    shared_end = ''     # 共享额度或预留不够再领一笔的原因
     features = task.executor.feature_set
     gate = FrameGate()
     window_retry = WindowRetry(task)
@@ -253,17 +241,27 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
         journal.assert_clear()
     elif mode == 'coffee' and hasattr(journal, 'coffee_reward') and journal.coffee_reward().has_pending():
         task.info_set('咖啡待核记录', '空闲行程有待核验记录，已锁定付费领奖，免费刷关可继续')
+    shared = reward_budget.shared_resource(task, 'idle_trip') if count else None
+    if shared is not None:
+        # 价格不明的关按最低一档核对：连最便宜的都付不起，就不为领奖开局。
+        why = shared.cannot_start(reward.COSTS[0] if mode == 'coffee' and not idle_clear else reward.COST)
+        if why and mode == 'vine':
+            task.vine_free, task.vine_claimed, count = why, claimed(), 0      # 不领奖照样能打，跳过奖励
+        elif why:
+            return f'{why}，没有开始'
     vine_new_game_started = False
     vine_new_hand_reads = 0
     vine_old_record = None
     vine_archive_failed = False
     vine_shop_hold = VINE_SAME_GAME
+    settlement_sent = False
     losses = 0
     role_flow = None
     role_switched = False
+    repeat_limit = repeats
     stay = False    # 领取次数没满、又没有下一关可去：不再退出结算，到账后直接「重新挑战」
     if mode == 'vine':
-        from src.daily_flow.modules.vine import COUNTER_REASON, RETRY_OPTION, continue_paid, free_retry
+        from src.daily_flow.modules.vine import RETRY_OPTION, continue_paid, entry_gap, free_retry
         from src.daily_flow.modules.vine_roles import (AUTO_ROLE_OPTION, ROLES, RoleAdvance,
                                                       next_role_arrow, same_arrow, same_entry_action)
         role_flow = RoleAdvance()
@@ -273,8 +271,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
     previous = last_click = None
     starting = True
     pending_hand = None
-    # 提交时 Player.receipts 的值。Player 确认本手回执后该值增加，外层只在此时消费一次（#146）。
-    receipt_base = 0
     # 新手牌已确认、本程序在这手牌上尚未发出任何点击。确认到首次点击按当前选牌计时（自确认起 18 秒）。
     fresh_hand = False
     # 已确认新手牌的 (出牌, 弃牌) 剩余次数。保留到下一次提交或离开牌桌的点击；期间读到不同次数不点击。
@@ -282,11 +278,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
     # 确认新手牌后由本程序抬起的牌位。提交时抬起的牌须与之完全一致：用户或残留抬起的牌即使正是所需的牌，
     # 本程序只「取消」多余的那张也不能让它们变成本程序所选。None 表示这手牌不按此核对（如新回合首手）。
     own_raised = None
-    redeal_phase = redeal_since = redeal_candidate = None
-    redeal_reviews = 0
-    vine_extended = redeal_evidence = False
-    vine_stage = None
-    redeal_logged = set()
     recheck_misses = 0
     entry_misses = 0
     # 本任务已发出过到达入口页的输入（大世界导航、切角色箭头）：此后入口页暂缺按原等待期限，不用张数上限。
@@ -315,6 +306,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
         stay, advancing, role_switched, task.vine_paid_receipt = True, None, False, False
         task.info_set('通关进度', '没有下一关可去，重打当前选中的关卡')
 
+    def unpaid_end():
+        """共享额度用完后没有下一关可去：离开没领的奖励预览，按正常结束返回。"""
+        end = reward.leave_unpaid(task, native, journal, read_frame, matcher, guard)
+        return (f'已核验领取 {claimed()}，消耗 {spent} 点空闲行程；{task.vine_free}，跳过领奖' + (end and '；' + end))
+
     def round_started(clicked):
         """「回合开始」已过去，清空外层记的上一手状态。本程序点的和玩家自己点掉的都走这里（#241）。
 
@@ -332,7 +328,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
     def guard(holding=False):
         lease.assert_valid()
         if idle_clear:
-            if task.config.get('消耗模式', '全部') != idle_mode or idle_limit(task.config) != count:
+            if task.config.get('消耗模式', '全部') != idle_mode or idle_limit(task.config) != authorized:
                 raise RuntimeError('领取次数已变更，停止本轮')
         elif (task.config.get('刷到空闲行程用完') is True) != claim_all:
             raise RuntimeError('领取次数已变更，停止本轮')
@@ -342,7 +338,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             from src.daily_flow.modules.vine import continue_paid, skip_to_next
             if not (continue_paid(task) if count else skip_to_next(task)):
                 raise RuntimeError('红藤通关设置已变更，已停止切关')
-        if holding or race is not None:
+        if holding:
             check_key_runtime(task)
         else:
             check_task_runtime(task)
@@ -377,19 +373,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return changed + (resumed - blocked_at), resumed
         return resumed, resumed
 
-    def redeal_limit():
-        return VINE_WAIT_CAP if vine_extended else VINE_REDEAL_DEADLINE
-
-    def redeal_late(now):
-        return mode == 'vine' and pending_hand is not None and now-changed >= redeal_limit()
-
-    def redeal_stop():
-        phase = VINE_REDEAL_PHASES.get(redeal_phase or 'transition')
-        if state.get('unsupported'):
-            phase = state['reason']     # 换牌后张数变成实机未启用的：等待期满时写明真正的原因（#193）
-        return (f'新手牌确认超过提交后 {redeal_limit():g} 秒（{phase}，复核 {redeal_reviews} 次），'
-                f'未接受迟到画面，停止操作')
-
     def nav_matcher(frame):
         def hit(name, x, y, r, b, threshold=.90):
             return unique_hit(frame, features, Feature('sp_auto_'+name,
@@ -405,26 +388,19 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return found
         return hit
 
-    if mode == 'riding':
-        from src.daily_flow.modules.riding_input import RaceKeys
-        race = controls.enter_context(RaceKeys(native, lambda: guard(holding=True)))
-        if count and task.config.get('仅测试首圈') is not False:
-            return '自动领奖需要关闭「仅测试首圈」'
     while True:
         try:
             frame = read_frame()
         except WindowTemporarilyBlocked as blocked:
             blocked_at = monotonic()
-            if race is not None:
-                race.release()
-                accelerating = False
             previous = result_before = None
             try:
                 window_retry.pause(blocked)
             except RetryExhausted as error:
                 return str(error)
             changed, last_seen = resume_wait(blocked_at)
-            redeal_since = None
+            if pending_hand:
+                pending_hand.resume()
             continue
         if not checked:
             if not features.check_size(frame) or any(not features.feature_exists(k) for k in templates):
@@ -432,6 +408,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             checked = True
 
         hit = matcher(frame)
+        settling = getattr(player, 'settling', None) if mode == 'vine' else None
+        repeat_skipped = mode == 'vine' and getattr(player, 'repeat_skipped', False)
+        # 从「等待结算」接手时没打过牌。末关点过跳过后，仍须核对免费重开的页面。
+        can_settle = played or bool(settling) or repeat_skipped
         if mode == 'vine':
             receipts = getattr(player, 'receipts', 0)
             if receipts > receipts_seen or entering and not starting:
@@ -443,10 +423,19 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             idle, idle_tick = idle + min(tick-idle_tick, VINE_STALL_STEP), tick
             if idle >= VINE_STALL_SECONDS:
                 raise vine_stop(f'牌局停滞：累计 {idle:.0f} 秒没有新进展（停滞上限 {VINE_STALL_SECONDS} 秒）')
+            player.free_repeat = not count and marked_last and can_settle and repeats > 0
             player.read_pass = read_pass
-            player.counter_pass = redeal_reviews if pending_hand is not None else 0
+            player.counter_pass = pending_hand.reviews if pending_hand else 0
         state = player.step(frame, task, hit)
+        if settlement_sent and (state['page'], state.get('label')) == ('stage', '结算'):
+            state = entry_gap('stage', '按钮', '已点过一次结算，关卡页仍在等待结算')
         page = state['page']
+        if settling == 'loss_summary' and page == 'challenge':
+            # 旧败局已回到入口，重新按启动时的规则选择角色，不占本轮重挑战次数。
+            player = player_cls()
+            starting = True
+            previous = last_click = None
+            entry_misses = 0
         if mode == 'vine':
             rounds = getattr(player, 'skipped_rounds', 0)
             if rounds > rounds_seen and pending_hand is None:
@@ -470,7 +459,13 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             vine_new_game_started = False
             if not vine_archive_failed:
                 vine_shop_hold = VINE_SAME_GAME
-        if mode == 'vine' and page in ('skip_reward','exit_win'):
+        if repeat_skipped:
+            if page not in ('result', 'transition', 'unknown', 'stuck') or (page == 'result' and not state.get('won')):
+                return '未确认通关后的下一步，已停止切关'
+        if mode == 'vine' and state.get('repeat'):
+            if not player.free_repeat or advancing:
+                return '未启用或未核验红藤结算后的切关'
+        elif mode == 'vine' and page in ('skip_reward','exit_win'):
             from src.daily_flow.modules.vine import continue_paid, skip_to_next
             paid = (count and page == 'exit_win' and continue_paid(task)
                     and (reward_checked and task.vine_paid_receipt or advancing in ('exited', 'select')))
@@ -598,9 +593,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 previous = None
                 task.sleep(.25)
                 continue
-        if race is not None and (page != 'race' or not state.get('keys')):
-            race.release()
-            accelerating = False
         gap = state.get('unconfirmed') if mode == 'vine' and page == 'unknown' else None
         where = state.get('where')
         if (gap and pending_hand is None
@@ -631,6 +623,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             task.sleep(.3)
             continue
         if starting and page == 'unknown' and not state.get('reason') and not state.get('gap'):
+            from src.daily_flow.modules import activity_nav
             first = activity_nav.observe(mode, frame, task, nav_matcher(frame))
             if first:
                 status = activity_nav.navigate(mode, first, task, native, journal, guard, read_frame, nav_matcher)
@@ -647,6 +640,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             result_before = None
         guard()
         now = monotonic()
+        elapsed = now-changed
+        if pending_hand:
+            decision = pending_hand.step(now, elapsed, state, player, waiting_animation, lambda: _vine_win_stage(hit))
+            if page in ('round_win', 'win_settle') and decision.stop:
+                return decision.stop
         if mode == 'coffee' and page == 'idle_escape':
             journal.assert_clear()
             try:
@@ -678,76 +676,33 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return f'当前选牌失败：新手牌已确认 18 秒仍未稳定到可点选，已停止{lacking}'
         if page in ('unknown', 'transition'):
             previous = None
-            # 出牌后人物演出会收起手牌，但牌桌的部分标志仍可能匹配。
-            # 此时不消耗手牌重识别次数，也不补点出牌或弃牌。
-            awaiting_vine = (mode == 'vine' and last_click is not None
-                             and (pending_hand is not None or last_click[0] in
-                                  ('round', 'round_win', 'shop', 'stage', 'challenge', 'result',
-                                   'tutorial', 'win_settle', 'win_summary', 'skip_reward', 'exit_win')))
-            # 日志区分：上一手待确认、当前选牌失败、新回合未就绪（#146）。
+            hand_stop = ''
             context = None
-            if mode == 'vine' and last_click is not None:
-                context = ('上一手待确认' if pending_hand is not None
-                           else '当前选牌' if last_click[0] == 'hand'
+            if pending_hand:
+                if decision.status:
+                    task.info_set('牌局状态', decision.status)
+                    waiting_animation = True
+                if decision.delay:
+                    task.sleep(decision.delay)
+                    continue
+                hand_stop = decision.stop
+            elif mode == 'vine' and last_click is not None:
+                context = ('当前选牌' if last_click[0] == 'hand'
                            else '新回合未就绪' if last_click[0] in ('round', 'round_win', 'shop') else None)
-            redeal = None
-            if mode == 'vine' and pending_hand is not None:
-                redeal = ('counters' if state.get('reason') == COUNTER_REASON
-                          else getattr(player, 'wait_phase', None))
-            if redeal not in VINE_REDEAL_PHASES:
-                redeal = None
-            candidate = getattr(player, 'candidates', None)
-            if redeal == 'second_frame' and (redeal_since is None or candidate != redeal_candidate):
-                # 换了一份不同的候选就重新起算，但总不超过 18 秒等待再加确认时长。
-                redeal_since, redeal_candidate = now, candidate
-            if redeal in ('counters', 'second_frame'):
-                # 已见新手牌证据：本次提交之后不再追加，沿用 #78 的期限。
-                redeal_evidence = True
-            if (awaiting_vine and pending_hand is not None and not vine_extended and not redeal_evidence
-                    and VINE_WAIT_SECONDS <= now-changed < VINE_REDEAL_DEADLINE
-                    and redeal not in ('counters', 'second_frame')):
-                # 牌桌仍收起：追加只读复核，期限自提交起封顶，只延长一次。
-                vine_extended = True
-            wait_limit = VINE_WAIT_CAP if vine_extended else VINE_WAIT_SECONDS
-            if redeal == 'counters' and now-changed < wait_limit and redeal_reviews < reread_limit:
-                # 新手牌已读全、只差按钮数字：在原等待期内只对按钮数字逐档复核，
-                # 不放宽牌角、不补点、不消耗重识别次数；下一帧由 counter_pass 生效。
-                redeal_reviews += 1
-            if redeal in ('count', 'counters', 'second_frame'):
-                redeal_phase = redeal
-            if redeal in ('count', 'counters', 'second_frame') and redeal not in redeal_logged:
-                # 每个阶段每次提交只记一次，不随交替帧反复刷新。
-                redeal_logged.add(redeal)
-                task.info_set('牌局状态', f'上一手待确认，等待新手牌：{VINE_REDEAL_PHASES[redeal]}，'
-                                          f'复核 {redeal_reviews} 次，期间不点击')
-                waiting_animation = True
-            elif awaiting_vine and pending_hand is not None and redeal not in ('count', 'counters', 'second_frame'):
-                # 只记阶段、已等秒数和追加复核轮次，不记 OCR、牌面或分数。弃牌后不会出现回合胜利，不查横幅。
-                stage = _vine_win_stage(hit) if pending_hand[0] == 'plays' else '等待演出'
-                rounds = (min(VINE_EXTRA_ROUNDS, int((now-changed-VINE_WAIT_SECONDS)//VINE_EXTRA_ROUND_SECONDS)+1)
-                          if vine_extended else 0)
-                if (stage, rounds) != vine_stage:
-                    vine_stage = stage, rounds
-                    extra = f'，追加复核第 {rounds}/{VINE_EXTRA_ROUNDS} 轮' if rounds else ''
-                    task.info_set('牌局状态', f'上一手待确认，{stage}，已等 {now-changed:.0f} 秒{extra}，期间不点击')
-                    waiting_animation = True
-            # 首份有效读数接近期限才出现时，只再等一段固定时长取独立新帧，不重发出牌或弃牌。
-            confirming = (redeal == 'second_frame' and redeal_since is not None
-                          and now-redeal_since < VINE_SECOND_FRAME_SECONDS
-                          and now-changed < 18+VINE_SECOND_FRAME_SECONDS)
-            if awaiting_vine and (now-changed < wait_limit or confirming):
-                if not waiting_animation:
-                    task.info_set('牌局状态', (f'{context}，' if context else '') + '等待牌局动画结束，期间不点击')
-                    waiting_animation = True
-                task.sleep(.20)
-                continue
+                if (last_click[0] in ('round', 'round_win', 'shop', 'stage', 'challenge', 'result',
+                                      'tutorial', 'win_settle', 'win_summary', 'skip_reward', 'exit_win')
+                        and elapsed < VINE_WAIT_SECONDS):
+                    if not waiting_animation:
+                        task.info_set('牌局状态', (f'{context}，' if context else '') + '等待牌局动画结束，期间不点击')
+                        waiting_animation = True
+                    task.sleep(.20)
+                    continue
             if context == '当前选牌' and not waiting_animation and now-changed >= .45:
                 # 上一手回执已消费：这里只是当前选牌画面暂缺，按普通重识别和未知画面上限处理。
                 # 点选后 .45 秒内是正常抬牌动画，不记。
                 task.info_set('牌局状态', '当前选牌画面未确认' + ('（新手牌已确认）' if fresh_hand else '')
                               + '，期间不点击')
                 waiting_animation = True
-            hand_timeout = awaiting_vine and pending_hand and not state.get('reason')
             partial_hand = mode == 'vine' and bool(state.get('reason'))
             if partial_hand:
                 # 抬牌动画尚未结束，仅短等新帧，不降低识别阈值、不补点。
@@ -755,14 +710,19 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     task.sleep(.045)
                     continue
                 # 桌面标志仍在，但一张牌或次数不清。重新读整帧，不沿用残缺状态。
+                if starting and state['reason'] == '手牌未读全' and hasattr(native, 'center_cursor'):
+                    # 接手时鼠标可能还停在牌上。只移到桌面中央，不点击，下一帧再认。
+                    native.center_cursor(0, guard)
                 starting = False
-                if rereads < reread_limit and not redeal_late(now):
+                if pending_hand and rereads < reread_limit:
+                    hand_stop = pending_hand.late_stop(elapsed, state)
+                if rereads < reread_limit and not hand_stop:
                     rereads += 1
                     read_pass = rereads
                     task.info_set('重新识别', f"{rereads}/{reread_limit} · {state['reason']}")
                     task.sleep(.65)
                     continue
-            if hand_timeout or partial_hand or now - last_seen > 18:
+            if hand_stop or partial_hand or now - last_seen > 18:
                 if mode == 'vine':
                     save = getattr(task, 'screenshot', None)
                     if callable(save):
@@ -772,33 +732,26 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     if state.get('gap'):
                         # 不是手牌超时：页面已认出，写明缺哪一项（#241）。
                         return f'红藤{_vine_gap(state)}（已等 {now-changed:.0f} 秒），未点击，停止操作'
-                    if partial_hand and rereads < reread_limit and redeal_late(now):
-                        return redeal_stop()
-                    if hand_timeout:
-                        if redeal in ('count', 'second_frame'):
-                            late = '超时' if redeal == 'second_frame' else ''
-                            return (f'出牌或弃牌后{VINE_REDEAL_PHASES[redeal]}{late}，'
-                                    f'复核 {redeal_reviews} 次，停止操作')
-                        if vine_extended:
-                            stage = vine_stage[0] if vine_stage else '等待演出'
-                            return (f'出牌或弃牌后画面未恢复（{stage}，已等 {now-changed:.0f} 秒，'
-                                    f'追加复核 {VINE_EXTRA_ROUNDS} 轮，复核 {redeal_reviews} 次），停止操作')
-                        return f'出牌或弃牌后画面未恢复（过场，复核 {redeal_reviews} 次），停止操作'
+                    if hand_stop:
+                        return hand_stop
                     if rereads:
-                        phase = (f'（{VINE_REDEAL_PHASES[redeal]}，等待中复核 {redeal_reviews} 次）'
-                                 if redeal else '（当前选牌失败）' if context == '当前选牌' else '')
+                        phase = decision.detail if pending_hand else '（当前选牌失败）' if context == '当前选牌' else ''
                         return f"已重新识别 {rereads} 次，{state.get('reason','未确认红藤画面')}{phase}{lacking}，停止操作"
                     if context == '当前选牌' and fresh_hand:
                         return f'当前选牌失败：新手牌已确认，选牌画面未恢复，已停止{lacking}'
                     if context in ('当前选牌', '新回合未就绪'):
                         what = '当前选牌失败' if context == '当前选牌' else context
                         return f'{what}：「{last_click[1]}」后未确认活动画面，已停止{lacking}'
-                detail = f'（结算页未退出：{exit_block}）' if exit_block else ''
-                return ('未确认活动画面，停止操作' if not last_click
-                        else f'「{last_click[1]}」后未确认活动画面{detail}，已停止')
+                unread = mode == 'coffee' and state.get('unread')
+                detail = f'（{unread}）' if unread else f'（结算页未退出：{exit_block}）' if exit_block else ''
+                if not last_click:
+                    return f'未确认活动画面{detail}，已停止' if unread else '未确认活动画面，停止操作'
+                return f'「{last_click[1]}」后未确认活动画面{detail}，已停止'
             task.sleep(.08)
             continue
         if page in ('stuck', 'lap_unknown', 'lap_done'):
+            if mode == 'vine' and task.vine_free and state.get('unpaid'):
+                return unpaid_end()
             return state['label']
         if rereads and (page != 'hand' or previous is not None):
             task.info_set('重新识别', f'已恢复 · 复核 {rereads} 次')
@@ -829,40 +782,24 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             hand_count = state.get('hand_size', len(state.get('cards', ())))
             if hand_count in vine_rules.LIVE_HAND_COUNTS:
                 task.vine_hand_count = hand_count
-        if mode == 'vine' and page == 'hand' and pending_hand and redeal_late(now):
-            return redeal_stop()
-        if mode == 'vine' and page == 'hand' and pending_hand:
-            # 结算动画中已选牌会先落下。只有对应次数扣减才是本手提交回执。
-            counter, before = pending_hand
-            counted = state.get(counter) == before - 1
-            # 数字可能先更新，原来的选牌和按钮仍在。此时不能把变化的计数
-            # 当成可再次提交的目标，等新手牌的选牌动作或回合结束页面。
-            receipted = getattr(player, 'receipts', 0) > receipt_base
-            if not counted or not receipted or (point is not None and point[1] == 692):
+        if pending_hand and page == 'hand':
+            if decision.stop:
+                return decision.stop
+            if decision.delay:
                 previous = None
-                if now-changed > (VINE_WAIT_CAP if vine_extended else VINE_WAIT_SECONDS):
-                    if counted:
-                        return '次数已减少，但新手牌未恢复，停止操作'
-                    return '未确认出牌或弃牌次数减少，停止操作'
-                if not waiting_animation:
-                    task.info_set('牌局状态', '上一手待确认，等待结算与新手牌恢复，期间不点击')
+                if decision.status:
+                    task.info_set('牌局状态', decision.status)
                     waiting_animation = True
-                task.sleep(.08)
+                task.sleep(decision.delay)
                 continue
-            # Player 已用两张独立新帧确认新手牌且次数已扣：本手回执只在这里消费一次。
-            # 此后按当前选牌计时和处理画面暂缺，不再沿用上一手的等待期限或按钮数字复核档位。
+            # 回执只消费一次。新手牌从确认时刻重新计时。
             pending_hand = None
-            redeal_phase = redeal_since = redeal_candidate = None
-            redeal_reviews = 0
-            vine_extended = redeal_evidence = False
-            vine_stage = None
             fresh_hand = True
             hand_counts = (state.get('plays'), state.get('discards'))
             own_raised = set()
-            # 新手牌有自己的重新识别次数；每次提交只消费一次回执，不会无限续期。
             rereads = read_pass = 0
             changed = now
-            task.info_set('牌局状态', f"新手牌已确认（{'出牌' if counter == 'plays' else '弃牌'}回执），恢复正常决策")
+            task.info_set('牌局状态', decision.status)
             waiting_animation = False
         hold = None
         if mode == 'vine' and page == 'hand' and hand_counts is not None:
@@ -888,14 +825,13 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             task.info_set('牌局状态', '牌局画面已恢复，继续核对操作')
             waiting_animation = False
         if page == 'result':
-            if not played:
+            old_loss = settling == 'loss_summary'
+            if not can_settle:
                 if last_click is None or last_click[0] in ('loss_summary','win_summary') or now-changed > 10:
                     return '当前停在结算页，不重复提交'
                 task.sleep(.15)
                 continue
-            if count and not reward_checked:
-                if mode == 'riding' and not (raced and state.get('skip')):
-                    return '未确认本轮骑术完赛可领奖，已停止'
+            if count and not reward_checked and not old_loss:
                 if result_before != state:
                     result_before = state
                     task.sleep(.45 if mode == 'vine' else .18)
@@ -918,24 +854,41 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 try:
                     cost = reward.claim_once(task, native, lease, journal, reward_frame, guard, budget)
                 except uncertain as error:
-                    raise reward.RewardUncertain(error.detail, f'。此前已核验领取 {completed}/{count}，'
+                    raise reward.RewardUncertain(error.detail, f'。此前已核验领取 {claimed()}，'
                                                  f'已核验消耗 {spent} 点空闲行程，不含本笔') from error
-                if not cost:
+                # 红藤一次可领多份：按已核验的消耗折算份数，不按点击次数（#230）。其他玩法仍是单笔。
+                shares = cost // reward.COST if mode == 'vine' and cost and cost > 0 and cost % reward.COST == 0 else 1
+                if not cost and getattr(cost, 'reason', None) == 'shared_budget':
+                    # 读数都已核实，只是共享额度或预留不够：放弃这一份，按正常结束离开结算页。
+                    if mode == 'vine':
+                        task.vine_free, task.vine_claimed, count = cost.text, claimed(), 0
+                        previous, changed = None, monotonic()
+                        task.info_set('红藤结算', f'{cost.text}，之后跳过领奖，继续免费打')
+                        continue
+                    from src.daily_flow.modules import coffee_idle
+                    energy = task._coffee_last_energy
+                    end = coffee_idle.finish(task, native, journal, read_frame, matcher, guard, skip_energy=energy, spare=True)
+                    return (f'已核验领取 {claimed()}，消耗 {spent} 点空闲行程；{cost.text}，这一份没有领；'
+                            f'剩余 {energy}/300，{end}')
+                if not cost or (mode == 'vine' and (cost != shares*reward.COST or shares > count-completed)):
                     detail = getattr(cost, 'text', '')
-                    if claim_all and '空闲行程不足' in detail:
+                    if not cost and claim_all and '空闲行程不足' in detail:
                         if mode == 'vine':
                             task.vine_paid_receipt = False
                         return f'空闲行程已不足 {reward.COST} 点，共核验领取 {completed} 次，消耗 {spent} 点空闲行程'
                     if mode == 'vine' and detail:
-                        return (f'红藤领奖{detail}。已核验领取 {completed}/{count}，'
+                        return (f'红藤领奖{detail}。已核验领取 {claimed()}，'
                                 f'已核验消耗 {spent} 点空闲行程')
                     if detail:
-                        return f'奖励或行程未确认（{detail}），已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
-                    return f'奖励或行程未确认，已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
-                completed += 1
+                        return f'奖励或行程未确认（{detail}），已核验领取 {claimed()}，消耗 {spent} 点空闲行程'
+                    return f'奖励或行程未确认，已核验领取 {claimed()}，消耗 {spent} 点空闲行程'
+                completed += shares
                 spent += cost
                 reward_checked = True
                 progressed()
+                # 行程扣减已核验，但道具数量没读到：份数照扣，不写获得了多少道具（#230）。
+                unread_amount = getattr(cost, 'reason', None) == 'amount_unread'
+                unread_claims += unread_amount
                 if idle_clear:
                     idle_after_energy = getattr(task, '_coffee_last_energy', None)
                     if type(idle_after_energy) is not int or not 0 <= idle_after_energy <= 300:
@@ -943,22 +896,46 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                                 '未读到剩余空闲行程，已停止')
                     task.info_set('剩余空闲行程', f'{idle_after_energy}/300')
                     idle_finished = idle_after_energy < reward.COST or completed == count
+                if shared is not None and completed < count and not idle_finished:
+                    # 再开一局仍领同一档：付不起就不开。
+                    price = cost if mode == 'coffee' else reward.COST
+                    shared_end = reward_budget.shared_resource(task, 'idle_trip').exhausted(price, shared.balance)
+                    idle_finished = bool(idle_clear and shared_end)
                 if mode == 'vine':
                     from src.daily_flow.modules.vine import continue_paid
                     # 从牌局中接手时不知道是哪位角色，退出去也认不出下一关，同样重打这一关。
                     task.vine_paid_receipt = bool(state.get('won') is True and continue_paid(task)
                                                   and not stay and getattr(player, 'chapter', None))
-                task.info_set('已核验领取', f'{completed}/{count}')
+                task.info_set('已核验领取', claimed())
                 task.info_set('本轮已核验行程消耗', spent)
+                if mode == 'vine' and completed < count:
+                    task.info_set('红藤结算', (cost.text if unread_amount else f'已核验领取 {shares} 份')
+                                  + f'，剩余 {count-completed} 份')
                 if completed == count and not (idle_clear and idle_finished):
                     if mode == 'vine':
                         task.vine_paid_receipt = False
+                    if unread_amount:
+                        return f'已核验消耗 {spent} 点空闲行程（{completed}/{count} 份），其中 {unread_claims} 笔道具数量未读清'
+                    if unread_claims:
+                        return (f'已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程，末笔道具 {cost*1000}，'
+                                f'其中 {unread_claims} 笔道具数量未读清')
                     return f'已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程，末笔道具 {cost*1000}'
+                if shared_end and mode == 'vine':
+                    task.vine_free, task.vine_claimed, count = shared_end, claimed(), 0
+                    task.vine_paid_receipt = state.get('won') is True      # 到账页上的「已领取」不算付费提示
+                    task.info_set('红藤结算', f'{shared_end}，之后跳过领奖，继续免费打')
+                elif shared_end and not idle_clear:
+                    return f'已核验领取 {claimed()}，消耗 {spent} 点空闲行程；{shared_end}，不再开下一局'
                 # 领取按钮原位可能已变成重新挑战。只使用到账后新识别的页面。
                 previous = None
                 changed = monotonic()
                 continue
-            if count:
+            if old_loss:
+                route = free_retry(state, 0, 1)
+                if not route:
+                    return '结算按钮未确认'
+                label, point = route
+            elif count:
                 if mode == 'vine' and task.vine_paid_receipt:
                     if now-changed > 8:
                         return '已核验红藤领奖，但未确认胜利退出按钮，未重复领奖'
@@ -979,11 +956,15 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     label = '重新挑战'
                     if not point or not (1150 <= point[0] <= 1260 and 955 <= point[1] <= 1020):
                         if now-changed > 5:
-                            return f'已核验领取 {completed}/{count}，未确认重新挑战，停止'
+                            return f'已核验领取 {claimed()}，未确认重新挑战，停止'
                         task.sleep(.12)
                         continue
             elif mode == 'vine' and state.get('won') is False:
                 route = free_retry(state, losses, loss_limit)
+                again = state.get('again')
+                if (not route and reward_checked and task.vine_free and losses < loss_limit
+                        and again and 1150 <= again[0] <= 1260 and 955 <= again[1] <= 1020):
+                    route = '重新挑战', again     # 刚领过最后一份的败局：只剩「退出」「重新挑战」
                 if not route:
                     return f'竞秘失败，已重挑战 {losses} 次，未领奖；已达上限或未确认免费重挑战'
                 loss_retry = True
@@ -995,9 +976,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 else:
                     route = result_route(state, mode, hit, advance, repeats, marked_last)
                 if not route:
+                    if mode == 'vine' and task.vine_free:
+                        return unpaid_end()
                     return '到达结算页，未领取。本轮核验消耗 0 点空闲行程'
                 label, point = route
-        if page in ('race','hand','beans','extras','brew','foam','round','round_win','shop','finish','score'):
+        if page in ('hand','beans','extras','brew','foam','round','round_win','shop'):
             played = True
         signature = (page, label, point, state.get('cards'), state.get('selected'),
                      state.get('plays'), state.get('discards'))
@@ -1010,11 +993,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             # 仅在原页原目标仍清晰可见时重试。牌序、已选、弃牌和出牌次数均在签名中。
             card = (mode == 'vine' and page == 'hand' and point[1] in (780, 965)
                     and len(state.get('cards', ())) in vine_rules.LIVE_HAND_COUNTS and state.get('selected') is not None)
-            # 非消费局内制作及活动导航按钮（不消耗资源）：经发送前复核后按 retry_limit / retry_delay 有限重试。
-            # 领奖、出牌、弃牌、商店购买等不可逆操作不自动重试。
+            # 回合胜利点空白、咖啡「开始制作」/局内制作及活动导航按钮（不消耗资源）：经发送前复核后有限重试。
             safe_retry = (card
                           or (mode == 'vine' and page in ('challenge','loss_summary','win_summary','round_win'))
-                          or (mode == 'coffee' and page in ('beans','extras'))
+                          or (mode == 'coffee' and page in ('list','beans','extras'))
                           or (mode in ('coffee','vine') and page in ('daily','active','stage','start')))
             retry = (safe_retry and same and signature == previous
                      and retried < retry_limit and now-changed >= retry_delay)
@@ -1052,6 +1034,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     sample = read_frame()
                     return sample, matcher(sample)
 
+                def shop_verified():
+                    player.shop_verified()
+                    progressed()
+
                 shop_checked = True
                 if vine_archive_failed or vine_shop_journal.has_pending():
                     task.info_set('红藤商店', f'有旧局内购买未核清，本局不自动补买，继续牌局（{vine_shop_hold}）')
@@ -1059,7 +1045,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 else:
                     try:
                         updated = handle_shop(task, native, lease, vine_shop_journal, shop_frame, guard,
-                                              strategy=player.strategy, on_verified=progressed)
+                                              strategy=player.strategy, on_verified=shop_verified)
                     except VineStop as stop:
                         stop.unsettled = vine_shop_journal.has_pending()
                         raise
@@ -1122,13 +1108,20 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                                 raise RuntimeError('咖啡订单或选中状态变化，未点击')
                             raise RuntimeError('咖啡结算或结束提示已变化，停止点击')
                     native.click_client('activity_'+page, point, coffee_guard)
-                elif (advancing or page in ('loss_summary', 'win_summary', 'tutorial', 'win_settle')
+                elif (advancing or page in ('skip_reward', 'loss_summary', 'win_summary', 'tutorial', 'win_settle')
                       or (mode == 'vine' and page in ('hand', 'result', 'stage', 'challenge', 'round', 'round_win'))):
                     def still_on_page():
                         guard()
-                        if page == 'hand' and redeal_late(monotonic()):
+                        if pending_hand and page in ('hand', 'round_win', 'win_settle'):
                             # 指针移动或落位复核期间越过新手牌确认期限，也不点击。
-                            raise RuntimeError(redeal_stop())
+                            stop = pending_hand.late_stop(monotonic()-changed, state)
+                            if stop:
+                                raise RuntimeError(stop)
+                        if state.get('repeat') or getattr(player, 'repeat_skipped', False):
+                            if (task.config.get('当前关为末关') is not True
+                                    or type(task.config.get('末关额外次数')) is not int
+                                    or task.config.get('末关额外次数') != repeat_limit):
+                                raise RuntimeError('红藤通关设置已变更，已停止切关')
                         if loss_retry and task.config.get(RETRY_OPTION, 0) != loss_limit:
                             raise RuntimeError('失败重挑战次数已变更，未重开')
                         if getattr(native, 'point', None) is None:
@@ -1137,26 +1130,31 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                         fresh = read_frame()
                         current = player.step(fresh, task, matcher(fresh))
                         guard()
+                        if pending_hand and page in ('round_win', 'win_settle'):
+                            stop = pending_hand.late_stop(monotonic()-changed, state)
+                            if stop:
+                                raise RuntimeError(stop)
                         if page == 'hand':
-                            # 悬停动画可能让牌角短暂倾斜。只在点选单张前补读，不重发点击，
-                            # 已读出的冲突、出牌、弃牌以及页面变化均立即拦截。
-                            # 只缺弃牌按钮等局部证据、已读出的内容与原决策一致时（#187）同样补读；
+                            # 悬停动画可能让牌角短暂倾斜，刚点的牌也可能还在落定。这时补读新帧，不重发点击；
+                            # 点选单张最多三张，出牌、弃牌只多看一张且不放宽容差。已读出的冲突和页面变化均立即拦截。
+                            # 点选单张时只缺弃牌按钮等局部证据、已读出的内容与原决策一致（#187）同样补读；
                             # 恢复后仍须与原决策完全相同才点，且只点一次。
                             def unread(seen):
-                                return player.incomplete_hand(seen) or player.evidence_gap(seen, state)
+                                return player.incomplete_hand(seen) or card and player.evidence_gap(seen, state)
                             looked = 0
-                            if card and unread(current):
+                            if unread(current):
                                 gap = current.get('missing')
                                 why = current.get('reason') or f'{gap}未确认'
                                 task.info_set('牌局状态', f'悬停时{why}，重新核对原牌位')
                                 try:
-                                    for attempt in range(1, min(3, reread_limit)+1):
+                                    for attempt in range(1, min(3 if card else 1, reread_limit)+1):
                                         if current.get('missing') and fresh_hand and monotonic()-changed > VINE_WAIT_SECONDS:
                                             break       # 新手牌到首次点击的期限已到，不再补读
-                                        task.sleep(.06)
+                                        task.sleep(.06 if card else .2)
                                         fresh = read_frame()
-                                        # 仅补读期间沿用普通重识别的两档容差，不能影响下一次操作。
-                                        player.read_pass = max(read_pass, min(attempt,2))
+                                        if card:
+                                            # 仅补读期间沿用普通重识别的两档容差，不能影响下一次操作。
+                                            player.read_pass = max(read_pass, min(attempt,2))
                                         current = player.step(fresh, task, matcher(fresh))
                                         guard()
                                         looked = attempt
@@ -1215,9 +1213,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     native.click_client('activity_'+page, point, guard)
             except WindowTemporarilyBlocked as blocked:
                 blocked_at = monotonic()
-                if race is not None:
-                    race.release()
-                    accelerating = False
                 previous = result_before = None
                 try:
                     window_retry.pause(blocked)
@@ -1247,6 +1242,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 if mode == 'vine' and page == 'round_win':
                     task.info_set('牌局状态', f'已点但未换页，复核后重试 {retried}/{retry_limit}')
             if mode == 'vine':
+                if (page, label) == ('stage', '结算'):
+                    settlement_sent = True
                 # 新局证据（#147），两项都要：
                 # 1. 本次运行点了只在没有进行中牌局时出现的开局按钮：关卡页「开始竞秘」（无继续、进度、
                 #    结算标志），或结算页「重新挑战」（上一局已结算，免费、付费领奖后、末关重复都算）。
@@ -1267,7 +1264,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 if page in ('win_settle', 'win_summary', 'skip_reward', 'exit_win'):
                     losses = 0
                 if page == 'skip_reward':
-                    advancing = 'skipped'
+                    if state.get('repeat'):
+                        player.repeat_skipped = True
+                    else:
+                        advancing = 'skipped'
+                    task.info_set('红藤结算', f"{state.get('preview') or '奖励预览'}，领取次数为 0，已点跳过，未领取")
                 elif page == 'exit_win':
                     advancing = 'exited'
                     # 新牌局使用新策略，但角色身份来自刚刚确认过的同一次挑战。
@@ -1300,14 +1301,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     else:
                         own_raised.add(slot)
                 if page == 'hand' and point[1] == 692:
-                    counter = 'plays' if state['action'] == 'play' else 'discards'
-                    pending_hand = (counter, state[counter])
-                    receipt_base = getattr(player, 'receipts', 0)
-                    redeal_phase = redeal_since = redeal_candidate = None
-                    redeal_reviews = 0
-                    vine_extended = redeal_evidence = False
-                    vine_stage = None
-                    redeal_logged = set()
+                    pending_hand = HandWait(state, player, reread_limit)
                 elif card or page in ('round', 'round_win', 'loss_summary', 'win_settle', 'win_summary',
                                      'skip_reward', 'exit_win', 'shop', 'result'):
                     pending_hand = None
@@ -1320,7 +1314,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             if page == 'result':
                 if idle_clear and idle_finished:
                     end = coffee_idle.finish(task, native, journal, read_frame, matcher, guard)
-                    return (f'已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程；'
+                    more = f'{shared_end}，不再开下一局；' if shared_end else ''
+                    return (f'已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程；{more}'
                             f'剩余 {idle_after_energy}/300，{end}')
                 if mode == 'vine':
                     task.vine_hand_count = None
@@ -1328,7 +1323,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 if loss_retry:
                     losses += 1
                     task.info_set('失败重挑战', f'{losses}/{loss_limit}')
-                elif not count:
+                elif not count and not old_loss:
                     if label == '重新挑战':
                         repeats -= 1
                     else:
@@ -1339,7 +1334,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     player.chapter = same_role      # 重新挑战还是同一位角色，打赢后才认得出下一关
                 shop_checked = False
                 played = False
-                raced = False
                 entered_coffee = False
                 reward_checked = False
                 result_before = None
@@ -1358,18 +1352,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     mode, page, state.get('next_key')) == ('coffee', 'extras', True):
                 if state['keys'] != ('space',):
                     return '咖啡按键与制作阶段不匹配'
-            elif race is not None and page == 'race':
-                journal.assert_clear()
-                race.update(state['keys'], state['seconds'])
-                raced = True
-                boost = 'shift' in state['keys']
-                if boost != accelerating:
-                    task.info_set('骑术加速指令', '按住 Shift' if boost else '松开 Shift')
-                    accelerating = boost
-                last_click = previous = None
-                changed = now
-                sleep(.015)
-                continue
             else:
                 return '按键与活动不匹配'
             journal.assert_clear()
@@ -1383,9 +1365,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 else:
                     native.activity_keys(state['keys'], state['seconds'], lambda: guard(holding=True))
             except WindowTemporarilyBlocked as blocked:
-                if race is not None:
-                    race.release()
-                    accelerating = False
                 if mode == 'coffee':
                     if page == 'enter':
                         entered_coffee = False
@@ -1403,10 +1382,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             changed = now
         else:
             previous = None
-            if now-changed > 25:
+            if now-changed > (90 if page == 'loading' else 25):
                 if mode == 'coffee':
                     stage = {'beans': '咖啡豆与杯型', 'extras': '配料', 'brew': '火候',
-                             'foam': '奶泡', 'result': '结算'}.get(page, page)
+                             'foam': '奶泡', 'result': '结算', 'loading': '载入制作画面'}.get(page, page)
                     return f'咖啡工坊：等待「{stage}」状态变化超时'
                 return '等待活动状态变化超时'
             task.sleep(.035 if page in ('brew','foam') else .10)

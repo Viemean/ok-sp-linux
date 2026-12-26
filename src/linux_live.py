@@ -238,28 +238,8 @@ class LinuxLiveInput:
         self.send_key('esc', down_time=0.06)
 
     def send_reward_point(self, action, point, guard):
-        reward_areas = {
-            'training_tab': (547, 200, 775, 276),
-            'settings_menu': (1519, 281, 1600, 359),
-            'settings_settings': (1194, 31, 1256, 96),
-            'settings_classic': (1544, 510, 1715, 587),
-            'settings_fold': (1544, 510, 1715, 587),
-            'settings_pick_simple': (1550, 680, 1715, 737),
-            'settings_simple': (1793, 15, 1896, 111),
-            'roam_entry': (501, 445, 619, 515), 'roam_tab': (279, 201, 484, 277),
-            'roam_claim': (1470, 342, 1601, 781), 'footprint_claim': (291, 308, 365, 722),
-            'pass_entry': (1395, 392, 1535, 516),
-            'pass_tasks_tab': (850, 27, 931, 103), 'pass_track_tab': (760, 25, 836, 102),
-            'pass_track_claim': (1314, 950, 1498, 1025), 'pass_tasks_claim': (1314, 950, 1498, 1025),
-        }
-        if action in reward_areas:
-            l, t, r, b = reward_areas[action]
-            if not (l <= point[0] < r and t <= point[1] < b):
-                raise RuntimeError('日常目标超出允许区域')
-        elif action not in {'events_entry', 'sign_entry', 'calendar_entry', 'mail_entry',
-                            'signin_claim', 'mail_claim', 'reward_close_overlay',
-                            'calendar_claim', 'mail_all'}:
-            raise RuntimeError('不支持的日常输入')
+        from src.daily_flow.click_policy import check_reward
+        check_reward(action, point)
         self.click_client(action, point, guard)
 
     @contextmanager

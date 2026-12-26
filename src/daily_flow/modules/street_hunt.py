@@ -7,15 +7,14 @@ from dataclasses import dataclass
 from math import dist, inf, sin
 from time import monotonic
 
+from src.daily_flow import reward_budget, turn_rate
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.key_runtime import hold_keys
 from src.daily_flow.modules import bounty_ui as ui, combat, fight_icon, street_ui
 from src.daily_flow.modules.bounty import AGAIN, FIGHT, FIGHT_LOST, BountyRun
-from src.daily_flow.modules.hotel_walk import RATE, SETTLE
-
 from src.daily_flow.modules.marker_vision import PATROL, Stillness, find_marker
-from src.daily_flow.modules.marker_walk import ARRIVED, Eyes, Limits, Sight, Walker, walk_to
-from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.marker_walk import ARRIVED, Eyes, Limits, Sight, Walker, walk_to, wrap
+from src.daily_flow.modules.reward_types import HOME, MENU
 from src.daily_flow.modules.street_ui import SPOTS
 from src.daily_flow.modules.street_vision import (BESIDE, FAR, GOLD, LOCK, NEAR, RED, Ring, can_expose, read_ring,
                                                   targeted, watching)
@@ -29,7 +28,7 @@ DESCRIPTIONS = {LIMIT: '抓到这么多个就停。0 表示不限，巡逻点走
 PROGRESS, WALKED, DONE, CLAIMED = '抓捕进度', '走过', '抓到', '领奖'
 HERE = '身边的可疑人物'      # 还没打开地图就在身边的
 
-DEAREST = 20                # 领一次最多花多少空闲行程；每 1 点换 1000 古董币
+CHEAPEST, DEAREST = 10, 20  # 领一次最少、最多花多少空闲行程；每 1 点换 1000 古董币
 WORTH = 1000
 SAME = 12                   # 两次认出的「领取」相差不到这么多像素，算同一个按钮（12-25 两次实领，光标移上去前后最多差 2）
 AT, GONE = 5, 25            # 离巡逻点这么多米算到了；标记走到约 15 米内会消失，最后读到的在 GONE 以内也算
@@ -38,14 +37,14 @@ PACES = 15, 60              # 找的时候每趟最少、最多往外走多少�
 NEARBY, WIDE = .8, 40       # 活动范围有这么多米算大片，走进它的几成以内就开始找
 BROAD, ROUND = 75, 25.      # 绕着巡逻点走时让它在侧面多少度；绕不开一排房子时贴着走多少秒
 SPEED, LEG = 4.2, 6.        # 走路每秒多少米（12-25 实机量过）；按一次 W 最多几秒
-NEARER = 130.               # 这么多秒没有离巡逻点再近 10 米，就算走不到，去下一个；太短会来不及绕过一排房子
+NEARER = 140.               # 这么多秒没有离巡逻点再近 10 米，就算走不到，去下一个；太短会来不及绕过一排房子
 STUCK, ASIDE = 1., 80       # 按着 W 而画面不动，这么多秒算被挡住；被挡住、走回来以后都转这么多度，换个方向
 ABOUT = {FAR: 14, NEAR: 5, BESIDE: 2}       # 尖角只分远近两档，走路时各按这么多米算
 KEEP, CHASE = 3., 45.       # 外圈暂时看不出方向（漏读一张，或人走出了范围），还照原来的方向走这么多秒；最多追多少秒
 TRIES = 3                   # 一次没对上人，最多重新靠近、观察几次
 BACK_OFF = .6               # 贴得太近看不出方向时往后退几秒
 SWEEP = 10, 7, 9.           # 镜头在人的右后方，准星落在人身上时尖角约指右 6～15 度：在 10±7 度之间扫 9 秒
-PACE = .45                  # 隔这么多秒才转下一下。12-25 实机隔 .1 秒连着转，几下合起来被当成甩鼠标，5 度转成 60 度
+PACE = .45                  # 隔这么多秒才转下一下：一下约 .35 秒才转完。12-25 实机隔 .1 秒连着转，叠起来又被放大（见 turn_rate），5 度转成 60 度
 LOCKED, READY = 6., .5      # 对上后最多等多少秒「揭发」：可疑的人约 4 秒就出现，普通人一直不出现；出现后再等一下才按
 CLOSED = 2.                 # 按着右键点了「揭发」，最多等多少秒看它消失
 CHANGE, REVEAL = 3., 15     # 揭发后这么多秒内换成战斗形态，还看得到大世界的小地图；最多等多少秒开打
@@ -82,7 +81,10 @@ class HuntRun(BountyRun):
         self.walked = self.seen = 0         # 走到几个巡逻点，看到几个可疑的人
         self.skipped = []                   # 哪些巡逻点没去成，为什么
         self.claimed, self.poor = [], False
+        self.short = ''                     # 共享额度或预留不够再领一次的原因
         self.met, self.wary = 0, False      # 在这个巡逻点追过几次；正在走路找人，有敌人扑上来要停下
+        self.sure = None                    # 转角核对过没有：None 还没有，False 是两张画面比不出来，照原来的比例转
+        self.aim_factor, self.aimed = 1., []        # 按住右键时，同样的移动量转的是平时的几倍；最近几次转了多少、尖角变了多少
         self.panel = None                   # 能揭发时的画面，右侧写着他是哪一种
 
     def frame(self):
@@ -131,6 +133,8 @@ class HuntRun(BountyRun):
         """从大世界往高危人员地图走一页。"""
         if here == street_ui.CITY and self.plan.claims:
             self.poor = self.wait(lambda frame: street_ui.balance(frame, self.task) in range(DEAREST), 0)
+            if reward_budget.shared_resource(self.task, 'idle_trip') is not None:
+                self.short = self.exhausted(self.wait(lambda frame: street_ui.balance(frame, self.task), 0))
         point = None if here == HOME else self.wait(lambda frame: street_ui.onward(frame, self.task, here), 6,
                                                     '菜单里没找到「侦破高危人员」')
         self.act((lambda: self.click('next', point)) if point else lambda: self.native.send_reward_esc(self.guard),
@@ -183,12 +187,49 @@ class HuntRun(BountyRun):
     def marked(self, frame):
         return find_marker(frame, kind=PATROL) is not None
 
-    def turn(self, degrees, **options):
-        """转视角，右正左负。一次最多转约 120 度，分几次时隔开一点。"""
-        left = round(degrees/RATE)
+    def check_turn(self):
+        """站着核对一次转角。核对过就不再做，直到下一次去巡逻点，或转完发现对不上。"""
+        if self.sure is None:
+            self.sure = turn_rate.ready(self.native, self.picture, self.guard, self.task.sleep)
+
+    def turn(self, degrees):
+        """站着转视角，右正左负。转得多了两张画面比不出来，所以超过 25 度就先转 20 度，再照真的转了多少转完剩下的。"""
+        if abs(degrees) > 25:
+            degrees -= self.turn_once(20 if degrees > 0 else -20)
+        self.turn_once(degrees)
+
+    def turn_once(self, degrees):
+        """转一下，返回真的转了多少度。和画面比一比，对不上就记下，下次转之前重新核对。"""
+        if self.picture() is None and not self.wait(self.world, 1):
+            return 0.               # 切了页面，不在大世界了，不转
+        self.check_turn()
+        rate = turn_rate.TURN
+        units = rate.units(degrees)
+        if not units:
+            return 0.
+        before = self.picture() if abs(degrees) <= 25 else None
+        self.shift(units)
+        self.task.sleep(turn_rate.SETTLE)
+        after = None if before is None else self.picture()
+        if after is None:
+            return degrees
+        actual = turn_rate.turned(before, after)
+        # 刚才还比得出来，现在转过了 35 度：玩家动过鼠标，这一下放大了约 4.2 倍。量它是按什么比例转的。
+        if actual is None and self.sure and abs(degrees) > 8:
+            self.sure = turn_rate.measure(self.native, self.picture, self.guard, self.task.sleep, steady=False)
+            actual = units*rate.value if self.sure else None
+        if actual is None:
+            return degrees
+        if abs(actual-degrees) > max(1.5, .2*abs(degrees)):
+            rate.known = rate.learn(units, actual) and rate.usual       # 变成了量定过的另一种就直接用，不必重新核对
+            self.sure = rate.known or None
+        return actual
+
+    def shift(self, left):
+        """一次最多转约 120 度，分几次时隔开一点。"""
         while left:
             part = max(-20000, min(20000, left))
-            self.native.view_turn(part, self.guard, **options)
+            self.native.view_turn(part, self.guard)
             left -= part
             if left:
                 self.task.sleep(PACE)
@@ -198,6 +239,7 @@ class HuntRun(BountyRun):
         大片区域进了八成就停，小片区域它在房子中间走不进去也停，都是这时的距离。一直没有走近算走不到，为 None。"""
         last, best, end, side = None, inf, monotonic()+NEARER, 1
         enough = NEARBY*reach if reach >= WIDE else AT
+        self.sure = None        # 玩家随时可能动一下鼠标，每次出发都核对
 
         def near(sight):
             nonlocal last, best, end
@@ -209,6 +251,7 @@ class HuntRun(BountyRun):
         while monotonic() < end:
             if not self.wait(self.marked, 3):
                 return 0        # 看不到标记，说明就在旁边
+            self.check_turn()
             way = walk_to(self.native, Eyes(self.frame, self.task, PATROL), self.guard, Walker(Limits(total=240.)), near)
             if last is not None and AT < last <= reach and self.wait(self.marked, 0):
                 return last
@@ -326,10 +369,10 @@ class HuntRun(BountyRun):
 
     def face(self, color=RED, offset=0):
         """转到外圈尖角所指的方向，让它落在正前方右边 offset 度，返回转之前的外圈。"""
+        self.check_turn()       # 要核对就在看外圈之前，免得量完人已经走开
         ring = next(filter(None, (read_ring(self.frame()) for _ in range(4))), None)    # 偶尔一张认不出，多看几张
         if ring and ring.color == color and ring.angle is not None:
             self.turn(ring.angle-offset)
-            self.task.sleep(SETTLE)
         return ring
 
     def follow(self, color, there):
@@ -380,11 +423,12 @@ class HuntRun(BountyRun):
         self.say('按住右键看是谁')
         press = combat._controller(self.native, self.guard)
         begin = turned = monotonic()
-        locked = ready = struck = None
+        locked = ready = struck = previous = None
+        self.aimed = []
 
         def scan():
             """看一张画面，说可以松开右键没有。对上人时不转，又丢了就接着扫。同一张画面里既对着人又写着「揭发」才按左键。"""
-            nonlocal begin, turned, locked, ready, struck
+            nonlocal begin, turned, locked, ready, struck, previous
             frame, now = self.frame(), monotonic()
             aligned = watching(frame) == LOCK
             ready = (ready or now) if aligned and can_expose(frame) else None
@@ -397,19 +441,42 @@ class HuntRun(BountyRun):
                     struck = now
                 return False
             if aligned:
+                previous = None
                 locked = locked or now
                 return now-locked >= LOCKED
             if locked:
                 locked, begin = None, now
             ring = read_ring(frame)         # 对着人的时候小地图不显示，认不出外圈就不转
-            if ring and ring.angle is not None and now-turned >= PACE:
-                self.turn(.8*(ring.angle-SWEEP[0]-SWEEP[1]*sin(now-begin)), observing=True)
-                turned = now
+            if ring and ring.angle is not None:
+                if now-turned >= PACE:
+                    if previous and now-previous[0] >= .3:
+                        self.learn_aim(previous[2], wrap(previous[1]-ring.angle))
+                    step = .8*wrap(ring.angle-SWEEP[0]-SWEEP[1]*sin(now-begin))
+                    if len(self.aimed) < 3:         # 头两下转小一点，倍数还没有核对过
+                        step = max(-12., min(12., step))
+                    units = max(-20000, min(20000, turn_rate.TURN.units(step/self.aim_factor)))
+                    if units:
+                        self.native.view_turn(units, self.guard, observing=True)
+                    turned, previous = now, (now, ring.angle, units*turn_rate.TURN.value)
+                elif not previous:                  # 刚按下还没转，这段时间尖角的变化都是人自己走出来的
+                    previous = now, ring.angle, 0.
             return now-begin >= SWEEP[2]
         hold_keys(press, ('right',), 2*SWEEP[2]+LOCKED, self.guard, scan)
         if struck and ready:        # 按着右键点没有反应，就松开马上再点一次：12-23 成功的那次是这样点的
             hold_keys(press, ('left',), .08, self.guard)
         return bool(struck and self.provoke())
+
+    def learn_aim(self, turned, moved):
+        """观察瞄准有自己的灵敏度，先当它和平时一样。人自己也在走，尖角每次都会多变一点，只看一次会算错：
+        和转得最不一样的那次相减，差得明显才改。往小里改会让下一下转得更多，要转得够多才算数。"""
+        self.aimed = [*self.aimed[-3:], (turned, moved)]
+        other = max(self.aimed, key=lambda one: abs(one[0]-turned))
+        more, seen = turned-other[0], moved-other[1]
+        if abs(more) < 2 or abs(seen-self.aim_factor*more) < 6:
+            return
+        times = seen/more
+        if times > self.aim_factor or times > .1 and abs(more) >= 12:
+            self.aim_factor = min(9., times)
 
     def provoke(self):
         """揭发以后有的自己现形动手，有的接着走路，几秒没人打他这场就散了：红标锁在正中就打，逼他现形。没打起来返回 False。"""
@@ -474,10 +541,42 @@ class HuntRun(BountyRun):
         if left:
             self.skipped.append(f'{place}的奖励没捡到（没花空闲行程）')
 
+    def exhausted(self, balance=None, price=CHEAPEST):
+        """共享额度或预留已确认不够领一次的原因。还没看到价钱时按最便宜的算。"""
+        shared = reward_budget.shared_resource(self.task, 'idle_trip')
+        return shared.exhausted(price, balance) if shared is not None else ''
+
+    def decline(self):
+        """共享额度不够领眼前这一份：点「放弃」关掉窗口，不碰「领取」。"""
+        point = self.wait(lambda frame: street_ui.give_up(frame, self.task), 3, '领奖窗口里没找到「放弃」，没有领，请手动处理')
+
+        def last_look():
+            self.guard()
+            if self.native.point is not None:
+                now = street_ui.give_up(self.frame(), self.task)
+                if not now or dist(now, point) > SAME:
+                    raise RuntimeError('点「放弃」前窗口变了，没有领，请手动处理')
+        self.act(lambda: self.native.click_client(f'{self.KEY}_giveup', point, last_look),
+                 lambda frame: street_ui.give_up(frame, self.task), self.world, '点了「放弃」没有关掉领奖窗口，没有领，请手动处理')
+
     def claim(self, price, point):
         """窗口里的价钱核对过才来。点一次「领取」，看到到账才算领到；看不清就保留记录并停下，不再点。"""
         task, coins = self.task, price*WORTH
         before = self.wait(lambda frame: street_ui.balance(frame, task, street_ui.PURSE_AREA), 3)
+        budget = reward_budget.shared_resource(task, 'idle_trip')
+
+        def authorization():
+            claims = min(self.plan.claims, settings(task.config).claims)
+            return max(0, claims - len(self.claimed)) * DEAREST
+
+        if budget is not None:
+            authorized = authorization()
+            if budget.available(balance=before, authorized=authorized) < price:
+                reason = budget.blocked(price, balance=before, authorized=authorized)
+                if before is None or not budget.exhausted(price, before):
+                    raise RuntimeError(reason)
+                self.short = reason
+                return self.decline()
         if before is None or before < price:
             raise RuntimeError('领奖窗口上没读到够用的空闲行程，没有领，请手动处理')
         plan = ActionPlan('street', 'street_reward', 'result', 'street_claim', f'空闲行程减少 {price}，获得古董币 {coins}',
@@ -491,17 +590,34 @@ class HuntRun(BountyRun):
             self.guard()
             if self.native.point is None:       # 光标还没到
                 return
-            now = street_ui.offer(self.frame(), task)
+            frame = self.frame()
+            now = street_ui.offer(frame, task)
             if not now or now[0] != price or dist(now[1], point) > SAME:
                 raise RuntimeError('点「领取」前窗口变了，没有领，请手动处理')
+            if budget is not None:
+                # begin 已锁住本笔额度，按下前核对同一份预算、授权与余额。
+                if (reward_budget.shared_resource(task, 'idle_trip') is not budget or budget.pending != token
+                        or authorization() < price or street_ui.balance(frame, task, street_ui.PURSE_AREA) != before):
+                    raise RuntimeError('点「领取」前空闲行程预算、授权或余额变了，没有领，请手动处理')
             looked = True
         try:
+            if budget is not None and not budget.begin(token, price, balance=before, authorized=authorized):
+                raise RuntimeError(budget.blocked(price, balance=before, authorized=authorized) or '单项授权不足')
             self.native.click_client(f'{self.KEY}_claim', point, last_look)
-            if not self.wait(lambda frame: street_ui.receipt(frame, task, coins), 4) and not self.paid(before-price):
+            if self.wait(lambda frame: street_ui.receipt(frame, task, coins), 4):
+                verified = budget is None or budget.confirm_charge(token, price, verified=True)
+            elif budget is None:
+                verified = self.paid(before-price)
+            else:
+                after = self.city_balance()
+                verified = after == before-price and budget.confirm(token, balance=after, verified=True)
+            if not verified:
                 raise RuntimeError('点了「领取」没有读到到账')
             self.journal.confirm(token, plan.expected_effect)
         except Exception as error:
             if not looked and self.journal.withdraw_unsent(token):      # 还没按就停下了，没有这一笔
+                if budget is not None:
+                    budget.withdraw_unsent(token)
                 raise
             self.journal.mark_uncertain(token, '自动刷狼人领奖未核验：' + type(error).__name__)
             raise RuntimeError('自动刷狼人领奖结果不明，保留待核验记录，不重试') from error
@@ -510,9 +626,22 @@ class HuntRun(BountyRun):
 
     def paid(self, left):
         """到账那一行只出现两秒，没赶上就去城中动向看：空闲行程正好剩这么多（中间可能刚回了 1 点）。"""
+        self.open_city()
+        return self.wait(lambda frame: street_ui.balance(frame, self.task), 5) in (left, left+1)
+
+    def open_city(self):
         while (here := self.where()) != street_ui.CITY:
             self.onward(here)
-        return self.wait(lambda frame: street_ui.balance(frame, self.task), 5) in (left, left+1)
+
+    def city_balance(self):
+        self.open_city()
+
+        # wait 忽略假值，余额恰好为零也要能连续两帧读到。
+        def read(frame):
+            balance = street_ui.balance(frame, self.task)
+            return (balance,) if balance is not None else None
+        result = self.wait(read, 5)
+        return result[0] if result else None
 
     # ---- 一轮 ----
     def run(self):
@@ -525,6 +654,8 @@ class HuntRun(BountyRun):
                 return self.finish('已抓到设定的个数')
             if plan.claims and len(self.claimed) >= plan.claims:
                 return self.finish('已领到设定的次数')
+            if plan.claims and (why := self.short or self.exhausted()):
+                return self.finish(f'{why}，不再领奖')
             if checked < len(self.done):        # 刚开始，或刚抓完一个：身边还有就先抓，再打开地图
                 checked = len(self.done)
                 if self.wait(self.alarmed, 1):
@@ -533,6 +664,8 @@ class HuntRun(BountyRun):
             here = self.open_map()
             if self.poor:
                 return self.finish(f'空闲行程不到 {DEAREST} 点，不够领奖')
+            if self.short:
+                return self.finish(f'{self.short}，不再领奖')
             if tour is None:
                 first = SPOTS.index(here)
                 tour = (spot for spot in SPOTS[first:]+SPOTS[:first] if spot in plan.spots)

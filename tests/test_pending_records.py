@@ -558,6 +558,15 @@ class RealRecordTests(Fixture):
         self.journal.reserve_overlay_close(token, 'mail')
         self.assertTrue(self.only_record().archivable)
 
+    def test_old_detective_record_explains_when_to_archive(self):
+        journal = self.journal.for_module('detective')
+        journal.begin(ActionPlan('detective', 'detective-3', 'pass_tasks', 'pass_tasks_claim',
+                                 '等待界面回执', mutating=True))
+        hint = self.only_record().check_hint()
+        for phrase in ('纪事', '12000/12000', '经验没变', '归档', '下周刷新后再领', '行录', '不能确认时保留记录'):
+            self.assertIn(phrase, hint)
+        self.assertTrue(journal.has_pending())
+
     def test_hints_follow_the_action_not_just_the_module(self):
         hints = {}
         for name in self.PLANS:
@@ -1643,6 +1652,16 @@ class PendingRecordsOffscreenTests(Fixture):
                 self.assertTrue(overview._manager.archive_button.isEnabled())
                 overview._manager.close()
 
+    def test_watch_uses_the_public_lease_state(self):
+        from types import SimpleNamespace
+        from src.overview import PendingWatch
+        lease = SimpleNamespace(held=True)
+        watch = PendingWatch(None, self.journal, lease, interval_ms=3_600_000)
+        self.addCleanup(watch.deleteLater)
+        self.assertTrue(watch.lease_busy())
+        lease.held = False
+        self.assertFalse(watch.lease_busy())
+
     def test_watch_notifies_once_per_record_set_without_taking_focus_or_lease(self):
         from PySide6.QtCore import Qt
         from src.overview import PENDING_ENTRY, PendingWatch
@@ -1793,7 +1812,7 @@ class PendingRecordsOffscreenTests(Fixture):
         seen = self.answer_box(dialog, button=CANCEL)
         self.assertEqual(seen['buttons'], [ARCHIVE, CANCEL])  # 不是系统自带的 Yes / No
         for part in ('咖啡工坊领奖记录', 'coffee:coffee_reward', 'daily-pending-coffee.json',
-                     '归档后解除的保护', '锁定咖啡、骑术、红藤和刷狼人消耗空闲行程的领奖', ARCHIVE_DIR_NAME, '不代表到账',
+                     '归档后解除的保护', '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖', ARCHIVE_DIR_NAME, '不代表到账',
                      '不会领取、重跑或计入已核验'):
             self.assertIn(part, seen['text'])
 
@@ -2099,8 +2118,6 @@ RAISE_SITES = [
     ('src/daily_flow/actions.py', '非法待核验续步', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖结果不明，保留待核验记录，不重试', 'kept'),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖记录缺失，未提交', ''),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖结果不明，已保留记录，不重试', 'kept'),
     ('src/daily_flow/modules/vine_reward.py', '红藤领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级结果不明，已停止并保留记录，不重试', 'kept'),
@@ -2120,6 +2137,7 @@ RAISE_SITES = [
     ('src/daily_flow/journal.py', '本次弹层关闭权限无效', ''),
     ('src/daily_flow/journal.py', '待核验记录与本次回执不匹配，保留原记录。', 'kept'),
     ('src/daily_flow/journal.py', '缺少核验证据，不能清除待核验记录。', 'kept'),
+    ('src/daily_flow/journal.py', '待核验记录一直被其他程序占用，没能更新，这一笔按结果不明保留。', 'kept'),
 ]
 
 
@@ -3019,7 +3037,7 @@ class RecoveryOffscreenTests(Fixture):
                 self.addCleanup(communicate.notification.disconnect, app._on_notification)
             self.assertEqual([(text, icon) for _w, icon, text, _s in window.pages],
                              [('待核验记录', 'alert'), ('打轴', 'timer'),
-                              ('抽卡总结', 'layers')])
+                              ('抽卡总结', 'layers'), ('路线编辑', 'globe')])
             page = window.pages[0][0]
             self.assertIn('1 笔', page.summary.text())
             # 其他测试可能重新导入过 src.overview：用 preview 实际引用的那份模块。

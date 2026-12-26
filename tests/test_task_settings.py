@@ -21,7 +21,7 @@ ADVANCED = '高级设置'
 AUTO = '自动历练'
 
 try:
-    from src.daily_flow.modules import bounty, combat, street_hunt, training_options, training_run as tr
+    from src.daily_flow.modules import bounty, combat, hotel_fight, street_hunt, training_options, training_run as tr
     from src.daily_flow.modules.training_goal import GOAL, ONLY
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -65,14 +65,14 @@ ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTa
 
 def first_screen():
     """卡片表格的「首屏常用设置」，展开前可见（子项按当前值另行显示）。"""
-    hotel = __import__('src.daily_flow.modules.hotel_difficulty', fromlist=['MODE']).MODE
+    hotel = __import__('src.daily_flow.modules.hotel_difficulty', fromlist=['MODE'])
     return {
         'DailyUnifiedTask': [AUTO],
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
         'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '刷到空闲行程用完', '通关后进入下一关'],
         'VineTask': ['领取次数', '刷到空闲行程用完'],
-        'HotelTask': [hotel, '旅馆自动选人', '旅馆选牌策略'],
+        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '旅馆选牌策略'],
         'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP],
         'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE],
     }
@@ -101,7 +101,7 @@ class LayoutTests(unittest.TestCase):
     def test_table_items_land_in_advanced(self):
         vine_plan = __import__('src.daily_flow.modules.vine_plan', fromlist=['POLICY_OPTION'])
         must = {
-            'DailyUnifiedTask': ['城市地产', '邮件', '城中漫游/足迹', '侦探行令', combat.ATTACK,
+            'DailyUnifiedTask': ['城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', combat.ATTACK,
                                  combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH, '保存执行报告',
                                  tr.RATE, tr.BUDGET, tr.RESERVE, tr.energy_refill.LIMIT, '总超时（秒）'],
             'CombatTask': [combat.FINISH, combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
@@ -111,7 +111,7 @@ class LayoutTests(unittest.TestCase):
                          '通关后切换下一位已解锁角色', '胜利领奖后继续下一关', '失败重挑战次数', '当前关为末关',
                          '总超时（秒）'],
             'HotelTask': ['旅馆目标阵容', '旅馆偏好属性', '旅馆流派偏好', '选人后自动登记', '旅馆智能选卡',
-                          '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], combat.HOTEL_DODGE,
+                          '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], hotel_fight.DODGE,
                           combat.HOTEL_ASSIST, '总超时（秒）'],
         }
         for name, keys in must.items():
@@ -149,9 +149,10 @@ class LayoutTests(unittest.TestCase):
                           '自动刷狼人（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
-        self.assertEqual(vine.config_description['领取次数'], '0 不领奖，每次领取消耗 5 点行程。')
+        self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
         self.assertIn('不可撤销', vine.config_description['E_s 自动出售知情者换卡'])
-        self.assertIn('不刷新', vine.config_description['使用秘密线索升级牌型'])
+        self.assertEqual(vine.config_description['自动更换商品'], '只花本局的秘密线索，每家店最多换两次。')
+        self.assertIn('不消耗行程', vine.config_description['使用秘密线索升级牌型'])
         self.assertIn('不消耗精力', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
         self.assertIn('不消耗精力', texts['TrainingTask'].config_description[tr.ALLOW])
         for name in ('DailyUnifiedTask', 'TrainingTask'):
@@ -162,14 +163,14 @@ class LayoutTests(unittest.TestCase):
         daily = make('DailyUnifiedTask').default_config
         for key in (AUTO, tr.ALLOW):
             self.assertIs(daily.get(key), False, key)
-        for key in ('城市地产', '邮件', '城中漫游/足迹', '侦探行令', '保存执行报告'):
+        for key in ('城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', '保存执行报告'):
             self.assertIs(daily[key], True)
         self.assertEqual((daily[tr.RATE], daily[tr.RESERVE], daily[tr.BUDGET], daily['总超时（秒）']),
                          (tr.SINGLE, 0, 180, 600))
         self.assertNotIn(tr.RUNS, daily)
         for name in ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'HotelTask'):
             config = make(name).default_config
-            dodge = combat.HOTEL_DODGE if name == 'HotelTask' else combat.OPTIONAL['dodge']
+            dodge = hotel_fight.DODGE if name == 'HotelTask' else combat.OPTIONAL['dodge']
             for key in (combat.ATTACK, combat.OPTIONAL['parry'], dodge):
                 self.assertIs(config[key], True, (name, key))
             for key in (combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E'):
@@ -353,6 +354,10 @@ class SavedConfigTests(unittest.TestCase):
             task = self.load('HotelTask')
             self.assertIn(mode, task.config_type['旅馆难度']['options'])
             self.assertEqual((task.config['旅馆难度'], task.config['X（降低档数）']), (mode, 3))
+            self.assertEqual(task.config['旅馆层级'], '辉煌岁月')  # 旧配置里没有这一项，照旧打原来的层级
+        for level in ('窃语与秘辛', '摩登时代', '辉煌岁月'):
+            self.write('HotelTask', {'旅馆层级': level})
+            self.assertEqual(self.load('HotelTask').config['旅馆层级'], level)
 
     def test_hotel_free_rewards_default_on_and_keep_saved_off(self):
         key = '领取旅馆免费奖励'
@@ -362,6 +367,16 @@ class SavedConfigTests(unittest.TestCase):
         self.assertIn(key, task.advanced_keys)
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
+
+    def test_vine_refresh_default_and_saved_off(self):
+        key = '自动更换商品'
+        self.write('VineTask', {'使用秘密线索升级牌型': False})
+        task = self.load('VineTask')
+        self.assertIs(task.config[key], True)
+        self.assertIs(task.config['使用秘密线索升级牌型'], False)
+        self.assertEqual(task.advanced_keys.index(key), task.advanced_keys.index('使用秘密线索升级牌型') + 1)
+        task.config[key] = False
+        self.assertIs(self.load('VineTask').config[key], False)
 
     def test_vine_total_limit_default_and_saved_values(self):
         """#178：只有红藤新配置用 7200 秒；OK 保留文件里类型相符的旧值，900 秒不会被改写。"""

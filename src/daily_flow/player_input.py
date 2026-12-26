@@ -14,6 +14,11 @@ _KEY_CODES = {
 _MOUSE_BUTTONS = {'lmb': 1, 'rmb': 2, 'mmb': 4, 'mb4': 0x10, 'mb5': 0x40}
 
 
+def f10_down():
+    """Linux 分支统一复用框架原生启停热键，不再轮询 Windows 全局 F10。"""
+    return False
+
+
 def last_input_tick():
     """最后一次物理输入的时间戳（毫秒）；游戏不在前台时返回 0。"""
     if not linux_overlay_host.is_game_foreground():

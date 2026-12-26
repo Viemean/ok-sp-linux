@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 import fnmatch
+from functools import wraps
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import secrets
 import time
 
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.window_lease import LeaseBusy, acquire_window_lease
 # 只读解析已拆到 journal_parse（#120）。下列原名继续从本模块导出，调用方和导入路径不变。
 from src.daily_flow.journal_parse import (BLOCKER, COFFEE, DAILY, HOTEL_FREE, LEGACY_ESTATE, VINE_SHOP,
                                           BAD_FORMAT as _BAD_FORMAT, CREATED as _CREATED, ID as _ID,
@@ -25,6 +27,25 @@ LEGACY_ESTATE_PENDING_PATH = Path('configs/estate-pending.txt')
 BLOCKER_INFIX = '-blocked-'  # daily-pending-blocked-*.json：归档复核失败后的保护记录（#68）
 GUARD_INFIX = '-archiving-'  # daily-pending-archiving-*.json：移出原记录前写下的归档进行中标记（#68）
 UNLISTABLE = 'unlistable.json'  # 目录列不出时虚拟的保护记录名，不对应真实文件
+BUSY_WAITS = (.05, .1, .2, .3, .4, .5)  # 记录文件被占用时，每次重试前等的秒数
+BUSY = ('待核验记录一直被其他程序占用，没能更新，这一笔按结果不明保留。'
+        '请在杀毒软件或网盘同步软件里排除 ok-sp 的 configs 文件夹，核对这一笔后再启动')
+
+
+def _patient(step):
+    """杀毒、同步软件常在文件刚写好时打开它看一会儿，Windows 这时不许换名或删除。隔一会儿再试，共约 1.5 秒。
+
+    只重复这一步文件操作，不会重发输入；一直占着就停下，原位的记录不变。"""
+    @wraps(step)
+    def run(*args, **kwargs):
+        for wait in (*BUSY_WAITS, None):
+            try:
+                return step(*args, **kwargs)
+            except PermissionError as error:
+                if wait is None:
+                    raise PermissionError(BUSY) from error
+            time.sleep(wait)
+    return run
 
 
 def _list_names(folder: Path) -> list[str]:
@@ -146,7 +167,7 @@ class ActionJournal:
         try:
             data = self.path.read_bytes()
             if _json_record_fields(VINE_SHOP, data)[3]:
-                self.archive_problem = '记录不是局内商店的升级或出售'
+                self.archive_problem = '记录不是局内商店的购买、出售或更换'
                 return False
             if expected is None or _digest(data) != expected:
                 self.archive_problem = '记录在开新局后出现或有变化'
@@ -237,7 +258,7 @@ class ActionJournal:
             detail = ActionJournal(self._root)._format_pending_detail()
             return f'存在未核验的日常操作记录，禁止新的自动输入；请先人工核对（{detail}）。'
         for record in records.values():
-            if not record.archivable:
+            if blocks_all_inputs(record):
                 return self._item_message(record)
         for record in records.values():
             if affects(record.kind, self.kind):
@@ -260,7 +281,8 @@ class ActionJournal:
     def begin(self, plan: ActionPlan) -> str:
         self.assert_clear()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        token = f'{plan.module_id}:{plan.action_id}:{time.time_ns()}'
+        # Windows 上连续两次领取可能读到同一时间戳，用 64 位随机数保持原有的 1～20 位十进制格式。
+        token = f'{plan.module_id}:{plan.action_id}:{secrets.randbits(64)}'
         record = {
             'token': token,
             'module_id': plan.module_id,
@@ -284,10 +306,12 @@ class ActionJournal:
 
     def _read(self) -> dict:
         try:
-            record = json.loads(self.path.read_text(encoding='utf8'))
+            record = json.loads(_patient(self.path.read_text)(encoding='utf8'))
             if self._written and record != self._written:
                 raise PendingOperationError('待核验记录与本次回执不匹配，保留原记录。')
             return record
+        except PermissionError as error:
+            raise PendingOperationError(BUSY) from error
         except (OSError, ValueError, RecursionError) as error:
             raise PendingOperationError('待核验记录无法读取，保留原记录并停止输入。') from error
 
@@ -298,6 +322,7 @@ class ActionJournal:
             ActionJournal(self._root, self.legacy_path).assert_clear()
         record = self._read()
         allowed = {'signin': {'signin_claim', 'calendar_claim'},
+                   'reputation': {'rep_claim'}, 'achievement': {'achievement_claim'},
                    'detective': {'pass_track_claim', 'pass_tasks_claim'},
                    'mail': {'mail_claim', 'mail_all'}, 'roam': {'footprint_claim'}}
         if (not isinstance(record, dict) or record.get('token') != token
@@ -308,16 +333,12 @@ class ActionJournal:
 
     def reserve_overlay_close(self, token: str, module_id: str) -> None:
         self.check_overlay_close(token, module_id)
-        record = self._read()
-        record['overlay_close_attempted'] = True
-        tmp = self.path.with_suffix(self.path.suffix + '.close.tmp')
-        with tmp.open('w', encoding='utf8') as handle:
-            json.dump(record, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp.replace(self.path)
+        read = self._read()
+        record = {**read, 'overlay_close_attempted': True}
+        _replace_json(self.path, record, read)
         self._written = record
 
+    @_patient  # 每次重试都重新核对是不是这一笔
     def confirm(self, token: str, evidence: str = '') -> None:
         record = self._read()
         if record.get('token') != token:
@@ -327,6 +348,7 @@ class ActionJournal:
         self.path.unlink()
         self._written = None
 
+    @_patient
     def withdraw_unsent(self, token: str) -> bool:
         """撤销本次 begin 写入、且调用方能证明从未交给输入驱动的记录。
 
@@ -354,14 +376,11 @@ class ActionJournal:
         return True
 
     def mark_uncertain(self, token: str, reason: str) -> None:
-        record = self._read()
-        if record.get('token') != token:
+        read = self._read()
+        if read.get('token') != token:
             return
-        record['uncertain'] = reason
-        record['updated_at'] = _now()
-        tmp = self.path.with_suffix(self.path.suffix + '.tmp')
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf8')
-        tmp.replace(self.path)
+        record = {**read, 'uncertain': reason, 'updated_at': _now()}
+        _replace_json(self.path, record, read)
         self._written = record
 
 
@@ -373,12 +392,15 @@ ARCHIVE_DIR_NAME = 'pending-archive'
 _MAX_RECORD_BYTES = 64 * 1024
 _UNREADABLE_STATUS = '记录无法读取'
 _ENERGY = {'training', 'hotel'}
+# 旧版骑术的未决记录仍占用行程，须允许核对和归档。
 _TRIPS = {COFFEE, 'riding', 'vine', 'street'}
 _SCOPES = {
     COFFEE: '咖啡工坊领奖', VINE_SHOP: '红藤秘弈局内商店',
     'estate': '城市地产', 'estate_assist': '地产协助', 'mail': '邮件', 'signin': '活动签到', 'roam': '城中漫游/足迹',
+    'reputation': '声望奖励', 'achievement': '成就奖励',
     'detective': '侦探行令', 'gift': '每日送礼', 'exploration': '探索开箱', 'street': '自动刷狼人领奖',
     'training': '自动历练', 'hotel': '旅馆宝箱', 'riding': '骑术领奖', 'vine': '红藤秘弈结算领奖',
+    'hotel_perks': '旅馆会员特权',
     **{kind: '旅馆' + name for kind, name in HOTEL_FREE.items()},
 }
 
@@ -387,7 +409,14 @@ def affects(kind, module):
     return kind == module or any(kind in group and module in group for group in (_ENERGY, _TRIPS))
 
 
-_TRIP_TEXT = '锁定咖啡、骑术、红藤和刷狼人消耗空闲行程的领奖。免费刷关和出牌不受影响。'
+def blocks_all_inputs(record) -> bool:
+    """只有可归档的已知分项记录才能单独限项。旧记录、异常保护及未知来源均阻止整轮。"""
+    kind = getattr(record, 'kind', record)  # 离线计划也接受已核对的分项名称。
+    return not (isinstance(kind, str) and kind in _SCOPES
+                and getattr(record, 'archivable', True) is True)
+
+
+_TRIP_TEXT = '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖。免费刷关和出牌不受影响。'
 _KIND_TEXT = {
     **{kind: (name + '记录', '锁定自动历练、使用稳定剂和旅馆宝箱领奖。' if kind in _ENERGY else
               _TRIP_TEXT if kind in _TRIPS else f'只锁定{name}。') for kind, name in _SCOPES.items()},
@@ -402,9 +431,11 @@ _ACTION_CHECK = {
     'coffee:coffee_reward': '咖啡工坊领奖：查看空闲行程是否已扣减 4～20（按关卡）、奖励道具是否已到账。',
     'riding:riding_reward': '骑术领奖：查看空闲行程是否已扣减、奖励道具是否已到账。',
     'hotel:hotel_reward': '旅馆住宿激励：查看精力是否已扣减 60 或 120、宝箱是否已消失、奖励道具是否已到账。',
+    'hotel_perks:activate': '在旅馆大厅打开「会员特权」，核对特权是否已激活、会员印章是否按标价扣减。',
     'vine:vine_reward': '红藤秘弈整局结算领奖：查看结算页领奖按钮是否已变为已领取、空闲行程是否已扣减、奖励道具是否已到账。',
     'vine:shop_upgrade': '红藤秘弈局内商店升级：在本局商店查看该牌型等级是否已提升、秘密线索是否已扣减。',
     'vine:shop_sell': '红藤秘弈局内商店出售：在本局查看该牌是否已从库存移除、秘密线索是否已返还。',
+    'vine:shop_refresh': '红藤秘弈更换商品：查看桌边服务是否出现新商品、秘密线索是否按标价扣减。',
     'gift:gift_give': '每日送礼：打开送礼页，查看「今日可赠送」次数和背包里的礼物是否已减少。',
     'gift:gift_buy': '每日送礼购买：打开银河商港的「内幕交换」，查看古董币是否已减少、背包里的礼物是否已增加。',
     'street:street_reward': '自动刷狼人领奖：查看空闲行程是否已扣减 10 或 20、古董币是否已到账。',
@@ -418,8 +449,11 @@ _ACTION_CHECK = {
 _MODULE_CHECK = {
     'signin': '活动签到：打开对应签到页，查看该日格子是否已领取。',
     'mail': '邮件：打开邮箱，查看邮件附件是否已领取。',
+    'reputation': '声望奖励：打开履迹，查看对应等级是否显示已领取。',
+    'achievement': '成就奖励：打开成就总览，查看一键领取是否消失或变灰。',
     'roam': '城中漫游/足迹：打开待办事项，查看该项礼盒和勾选是否已领取。',
-    'detective': '侦探行令：打开纪事和行录，查看经验和领取按钮是否已变化。',
+    'detective': '侦探行令：核对纪事经验和行录奖励。纪事显示本周经验上限 12000/12000 时，按钮亮着也领不了。'
+                 '确认当时只提示「已达本周经验上限」、经验没变，就归档这笔纪事记录，下周刷新后再领。行录奖励可照常领。',
 }
 _ESTATE_CHECK = '城市地产：查看地产收益和里程碑奖励是否已领取、余额是否已增加。'
 _GENERIC_CHECK = '在游戏内打开对应页面，查看该笔操作是否已生效。'
@@ -436,7 +470,7 @@ def _check_text(kind: str, operation: str) -> str:
     if operation in _ACTION_CHECK:
         return _ACTION_CHECK[operation]
     module, _, action = operation.partition(':')
-    # 签到、邮件、漫游和行令的动作名是「模块-序号」（reward_cycle）。
+    # 菜单领奖的动作名是「模块-序号」（reward_cycle）。
     if module in _MODULE_CHECK and re.fullmatch(re.escape(module) + r'-\d{1,5}', action):
         return _MODULE_CHECK[module]
     return _GENERIC_CHECK
@@ -619,13 +653,28 @@ def _write_new(path: Path, payload: dict) -> None:
         os.fsync(handle.fileno())
 
 
-def _replace_json(path: Path, payload: dict) -> None:
+def _replace_json(path: Path, payload: dict, read: dict | None = None) -> None:
+    """写满、落盘，再换名。read 是改之前读到的那一笔：每次换名前都重新核对，变了或没了就停，留着现有的文件。"""
     tmp = path.with_name(path.name + '.tmp')
-    with tmp.open('w', encoding='utf8') as handle:
+    with _patient(tmp.open)('w', encoding='utf8') as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.flush()
         os.fsync(handle.fileno())
-    tmp.replace(path)
+
+    @_patient
+    def swap():
+        if read is not None:
+            try:
+                same = json.loads(path.read_text(encoding='utf8')) == read
+            except PermissionError:
+                raise       # 只是被占着，隔一会儿再核对
+            except (OSError, ValueError, RecursionError):
+                same = False
+            if not same:
+                tmp.unlink(missing_ok=True)
+                raise PendingOperationError('待核验记录与本次回执不匹配，保留原记录。')
+        tmp.replace(path)
+    swap()
 
 
 def archive_pending_record(record: PendingRecord, *, confirmed: bool,
@@ -654,9 +703,8 @@ def archive_pending_record(record: PendingRecord, *, confirmed: bool,
         same_folder = False
     if not same_folder:  # 归档进行中标记按自身目录找原记录，目录不同就无法在中断后判断
         raise PendingArchiveError('记录文件与日常记录不在同一目录，不能在助手内归档；保留原记录。')
-    from src.daily_flow.actions import LeaseBusy, default_lease_manager
     try:
-        lease = (lease_manager or default_lease_manager()).acquire()
+        lease = acquire_window_lease(lease_manager)
     except LeaseBusy as error:
         raise PendingArchiveError('有任务正在操作游戏窗口，请等任务结束后再归档。') from error
     guard = None

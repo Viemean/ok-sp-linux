@@ -4,10 +4,13 @@ from time import monotonic
 from src import task_settings
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
-from src.daily_flow.modules import combat, hotel_difficulty, hotel_roster, hotel_strategy, hotel_policy, hotel_special
-from src.daily_flow.modules.hotel import run_hotel
+from src.daily_flow.modules import combat, hotel_difficulty, hotel_fight, hotel_roster, hotel_strategy, hotel_policy, hotel_special
+from src.daily_flow.modules.hotel import GO_ON_NOTE, HAND_NOTE, run_hotel
 from src.daily_flow.modules.hotel_free import CFG_FREE
+from src.daily_flow.modules.hotel_perks import CFG_PERKS
 from src.daily_flow.modules.hotel_progress import HotelRound
+from src.daily_flow.modules.hotel_reward import BUTTONS
+from src.daily_flow.reward_budget import shared_resource
 
 CFG_RUN_COUNT = '刷取次数'
 
@@ -21,7 +24,7 @@ class HotelTask(CombatTask):
         self.description = '实验功能。从大世界任何地方开始，支持循环刷取、四层速刷与可选宝箱领奖。按启停热键停止（默认 F9）。'
         self.instructions = ('实验功能，宝箱领奖与四层速刷默认关闭。在大世界任何地方都能启动，停在别的页面会先退出来；请别停在选人页启动，避免登记到错误难度。'
                              '「旅馆自动选人」默认关闭，开启后所选难度还没配队时自动选：主控灰姑娘，再配击破、生存、辅助各一名，先看练度再看优先级；配过的队伍不改。'
-                             '按设置选择辉煌岁月难度，优先走战斗门，并按主控与流派智能选择催化剂、'
+                             '按设置选择层级和难度，优先走战斗门，并按主控与流派智能选择催化剂、'
                              '礼宾卡、随机事件和免费纪念品。补给房里先回血，再用本局的入住招待券买东西，认不准或买不起就直接去下一间。'
                              '识别到退房结算页后退出，不重新挑战。'
                              '走不进下一扇门时停手等 3 分钟，手动走进去再松开键盘鼠标，就自动接着打。'
@@ -33,6 +36,7 @@ class HotelTask(CombatTask):
         hotel_policy.configure(self)
         self.default_config[CFG_RUN_COUNT] = 1
         self.default_config[CFG_FREE] = True
+        self.default_config[CFG_PERKS] = True
         self.config_type[CFG_RUN_COUNT] = {'min': 1, 'max': 99}
         self.default_config[hotel_special.CFG_CLAIM_REWARD] = False
         self.default_config[hotel_special.CFG_REWARD_MULT] = hotel_special.REWARD_MULT_SINGLE
@@ -42,7 +46,7 @@ class HotelTask(CombatTask):
         }
         self.default_config[hotel_special.CFG_FOUR_FLOOR] = False
         # 旅馆沿用专用的闪避开关和识别适配；普攻、格挡、闪避默认开启，开场锁敌默认关闭。
-        self.default_config[combat.HOTEL_DODGE] = True
+        self.default_config[hotel_fight.DODGE] = True
         self.default_config[combat.HOTEL_ASSIST] = ['2']
         self.config_type[combat.HOTEL_ASSIST] = {'type': 'multi_selection', 'options': ['2', '3', '4']}
         self.default_config[hotel_strategy.CFG_SMART_CARDS] = True
@@ -58,19 +62,20 @@ class HotelTask(CombatTask):
             hotel_roster.CFG_LINEUP, hotel_roster.CFG_AUTO_REGISTER, hotel_policy.TRACK, hotel_policy.WISHLIST)
             if key in descriptions}
         task_settings.arrange(
-            self, [hotel_difficulty.MODE, hotel_roster.CFG_AUTO_ROSTER, hotel_policy.MODE],
-            [CFG_RUN_COUNT, CFG_FREE, hotel_special.CFG_CLAIM_REWARD, hotel_special.CFG_REWARD_MULT,
+            self, [hotel_difficulty.LEVEL, hotel_difficulty.MODE, hotel_roster.CFG_AUTO_ROSTER, hotel_policy.MODE],
+            [CFG_RUN_COUNT, CFG_PERKS, CFG_FREE, hotel_special.CFG_CLAIM_REWARD, hotel_special.CFG_REWARD_MULT,
              hotel_special.CFG_FOUR_FLOOR,
              hotel_roster.CFG_LINEUP, hotel_roster.CFG_ELEMENT, hotel_roster.CFG_STYLE,
              hotel_roster.CFG_AUTO_REGISTER, hotel_strategy.CFG_SMART_CARDS, hotel_policy.TRACK,
              hotel_policy.WISHLIST, combat.ATTACK, combat.LOCK_ONCE, combat.OPTIONAL['parry'],
-             combat.HOTEL_DODGE, combat.HOTEL_ASSIST, TIMEOUT],
+             hotel_fight.DODGE, combat.HOTEL_ASSIST, TIMEOUT],
             descriptions={
                 **combat.DESCRIPTIONS,
                 hotel_roster.CFG_AUTO_ROSTER: '默认关闭。没配过队时自动选：主控灰姑娘，队友看练度和优先级。',
                 hotel_policy.MODE: '牌名不全或不在现行表时选中间。',
-                CFG_FREE: '最后一轮退房后领每周报酬和积分兑换，不动会员特权。',
-                CFG_RUN_COUNT: '连续刷取次数（1~99）；中途停机则终止。',
+                CFG_PERKS: '打完攒的会员印章自动加点，不花别的货币',
+                CFG_FREE: '最后一轮退房后只领每周报酬和积分兑换，会员特权单独设置。',
+                CFG_RUN_COUNT: '连续刷取次数（1~99），1 只刷一轮；中途停机则终止。',
                 hotel_special.CFG_CLAIM_REWARD: '开启后按领奖倍率领取 5/12、12/12 宝箱（消耗精力）。',
                 hotel_special.CFG_REWARD_MULT: '自动领奖倍率：单倍 60 精力，双倍 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层精英房（5/12）自动结束本局。',
@@ -78,17 +83,18 @@ class HotelTask(CombatTask):
                 hotel_roster.CFG_AUTO_REGISTER: '关闭后选完人停在「选择角色」页。',
                 hotel_policy.TRACK: '输出优先时按此流派匹配。',
                 hotel_policy.WISHLIST: '逗号分隔，优先于流派和通用策略。',
-                combat.HOTEL_DODGE: '核对战斗中的中央 Shift 和闪避提示。',
+                hotel_fight.DODGE: '核对战斗中的中央 Shift 和闪避提示。',
                 combat.HOTEL_ASSIST: '满能量亮起时按哪些助战键（默认 2，可多选，清空则关闭）。',
             },
             tips={
                 **combat.TIPS, **moved,
+                hotel_difficulty.LEVEL: '停在某个层级的登记页或房间里启动时，就打那个层级。',
                 hotel_difficulty.MODE: '最高-X 最低降到难度 I。',
                 CFG_RUN_COUNT: '打赢、按设置处理完宝箱并确认退出后，才算一轮并开始下一局；否则停在本局。',
                 hotel_special.CFG_CLAIM_REWARD: '开启后在 5/12 与 12/12 自动靠近紫色宝箱「住宿激励」按 F 并按「领奖倍率」领取（消耗精力）；关闭时 5/12 仅借紫箱定位后跳过、12/12 直接找退房离店门。',
                 hotel_special.CFG_REWARD_MULT: '开启自动领取宝箱奖励时生效：单倍领取消耗 60 精力，双倍领取消耗 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层打完精英房（5/12）自动结束：开了领奖则领完再退，没开直接退出。',
-                combat.HOTEL_DODGE: combat.TIPS[combat.OPTIONAL['dodge']],
+                hotel_fight.DODGE: combat.TIPS[combat.OPTIONAL['dodge']],
                 combat.HOTEL_ASSIST: '仅在旅馆战斗且中央圆盘出现罗马数字、对应槽位外环亮起时触发，让位于格挡和闪避；单槽冷却 1.5 秒。',
             })
 
@@ -108,17 +114,28 @@ class HotelTask(CombatTask):
     def task_journal(self, journal):
         return journal.for_module('hotel') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else journal
 
+    def shared_short(self):
+        """要领奖而共享精力额度已不够一箱时的原因：不为领不了的奖励再开一轮。"""
+        shared = shared_resource(self, 'energy') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else None
+        multiple = self.config.get(hotel_special.CFG_REWARD_MULT, hotel_special.REWARD_MULT_SINGLE)
+        return shared.exhausted(BUTTONS[multiple][0]) if shared is not None and multiple in BUTTONS else ''
+
     def run_flow(self, native, lease, journal):
         total = max(1, min(99, int(self.config.get(CFG_RUN_COUNT, 1) or 1)))
         timeout = int(self.config['总超时（秒）'])
         last_result = ''
         completed = 0
+        perks_failed = False
         try:
             for idx in range(1, total + 1):
+                if idx > 1 and (why := self.shared_short()):
+                    return f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）；{why}，不再开下一轮。'
                 self._hotel_deadline = monotonic() + timeout
                 self.info_set('旅馆轮次', f'{idx}/{total}')
-                receipt = HotelRound(collect_free=idx == total and self.config.get(CFG_FREE, True) is True)
+                receipt = HotelRound(collect_free=idx == total and self.config.get(CFG_FREE, True) is True,
+                                     between_rounds=idx > 1, perks_failed=perks_failed)
                 last_result = run_hotel(self, native, lease, journal, receipt)
+                perks_failed = receipt.perks_failed
                 if not receipt.complete:  # 没打赢、没按设置领完或没确认退出，都停在本局，不开下一轮
                     return last_result if total == 1 else f'第 {idx}/{total} 轮中止：{last_result}'
                 completed += 1
@@ -127,3 +144,8 @@ class HotelTask(CombatTask):
             return last_result if total == 1 else f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）。'
         finally:
             self._hotel_deadline = None
+
+    @staticmethod
+    def show_hotel_handoff(*, waiting):
+        """Linux 分支不启用无焦点日志浮窗，过门提示通过任务状态栏展示。"""
+        return None

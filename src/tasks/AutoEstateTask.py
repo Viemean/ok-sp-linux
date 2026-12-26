@@ -8,8 +8,8 @@ from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.estate_runner import estate_error_types, run_estate_cycle
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
+from src.estate_reader import read_estate
 from src.estate_run import EstateRun
-from src.tasks.EstateTask import read_estate
 
 _ERROR_TYPES = estate_error_types()
 
@@ -43,10 +43,7 @@ class AutoEstateTask(BaseSPTask):
                     gate = FrameGate()
 
                     def next_image():
-                        if self.live:
-                            driver.check()
-                        else:
-                            guard(driver.target)
+                        driver.check()
                         frame = self.next_frame()
                         frame = gate.accept(frame, self.executor,
                                             client_size=driver.size if self.live else (1920, 1080))

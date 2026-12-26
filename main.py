@@ -2,7 +2,8 @@ import os
 import sys
 from pathlib import Path
 
-from src.config import GAME_CLASS, GAME_EXE, build_config, config_from_env
+from src import task_registry as registry
+from src.config import ASSIST_TASKS, GAME_CLASS, GAME_EXE, MANUAL_TASKS, PAGE_TASKS, build_config, config_from_env
 
 
 # [LINUX-PORT-CRITICAL] Pure Linux entry on ok-script-linux (Gamescope + Vulkan + libei)
@@ -12,12 +13,15 @@ def create_app(config):
     from ok.util.GlobalConfig import basic_options
     from ok.ui.qt.common.config import cfg, Language
 
-    from src.task_settings import install as install_task_settings
+    from src.task_settings import install as install_task_settings, install_advanced
     install_task_settings()
+    install_advanced()
     from src.template_scale import install as install_template_scale
     install_template_scale()
     from src.ocr_button import install as install_ocr_button
     install_ocr_button()
+    from src.log_export import install as install_log_export
+    install_log_export()
     config['global_configs'] = [ConfigOption(
         '高级', default={'红藤重新识别次数': 3, '红藤重试次数': 3, '红藤重试间隔（秒）': 2},
         description='重新识别只读取新画面。补点限于红藤挑战入口和选牌。出牌、弃牌和领奖不重复提交。',
@@ -40,24 +44,17 @@ def create_app(config):
 
 
 def register_tasks(config, *, combat=False, activities=False):
-    """普通入口的任务由 build_config 按首屏顺序给出；这里只为 --combat、--activities 收窄。诊断入口不改。"""
-    tasks = config['onetime_tasks']
-    if not any(item[1] == 'DailyUnifiedTask' for item in tasks):
+    """专项入口保留专页，不带实时辅助。诊断入口不改。"""
+    if not (combat or activities) or not any(tuple(item) in MANUAL_TASKS for item in config['onetime_tasks']):
         return
-    if combat:
-        config['onetime_tasks'] = [['src.tasks.CombatTask', 'CombatTask']]
-    elif activities:
-        config['onetime_tasks'] = [['src.tasks.ActivityTask', name] for name in ('CoffeeTask', 'CoffeeIdleTask', 'VineTask')]
-    if combat or activities:  # 只做单项任务，不带实时辅助
-        from src.config import ASSIST_TASKS, PAGE_TASKS
-        config['onetime_tasks'] += [list(item) for item in PAGE_TASKS]
-        config['trigger_tasks'] = [item for item in config.get('trigger_tasks', []) if tuple(item) not in ASSIST_TASKS]
+    manual = registry.entries(registry.MANUAL, 'combat' if combat else 'activities')
+    config['onetime_tasks'] = [list(item) for item in manual + PAGE_TASKS]
+    config['trigger_tasks'] = [item for item in config.get('trigger_tasks', []) if tuple(item) not in ASSIST_TASKS]
 
 
-# v0.0.33 的外部编号。默认列表顺序已按首屏重排，旧编号一律换成类名，不按新位置解释。
-LEGACY_NUMBERS = {3: 'CoffeeTask', 4: 'VineTask',
-                  6: 'CombatTask', 7: 'TrainingTask', 8: 'HotelTask'}
-LEGACY_NAMES = {'自动战斗（单场测试）': 'CombatTask', '自动历练（最高已解锁）': 'TrainingTask'}
+LEGACY_NUMBERS = {t.number: t.name for t in registry.TASKS.values() if t.number}
+ACTIVITY_NUMBERS = {t.activity_number: t.name for t in registry.TASKS.values() if t.activity_number}
+LEGACY_NAMES = {t.old_name: t.name for t in registry.TASKS.values() if t.old_name}
 RIDING = ('RidingTask', '皇家骑术竞技赛', '皇家骑术竞技赛（测试）')
 ESTATE = ('GameEstateTask', 'AutoEstateTask', '自动地产收益领取', '自动地产收益领取（独立窗口）')
 
@@ -78,8 +75,10 @@ def resolve_task_args(argv, *, combat=False, activities=False):
     if name in ESTATE or (not combat and not activities and number == 2):
         raise RuntimeError('独立地产入口已移除，地产收益请用一键日常领取。请删除或调整旧计划任务。未启动游戏。')
     target = LEGACY_NAMES.get(name)
-    if not combat and not activities and number in LEGACY_NUMBERS:
-        target = LEGACY_NUMBERS[number]
+    if not combat and number is not None:
+        # 活动 2 仍指向红藤，不能按新增速清后的列表位置启动。
+        numbers = ACTIVITY_NUMBERS if activities else LEGACY_NUMBERS
+        target = numbers.get(number)
     if target:
         argv[:] = [*rest, '--task', target]
     return True

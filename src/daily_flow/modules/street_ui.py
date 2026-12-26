@@ -9,8 +9,8 @@ import numpy as np
 
 from src.daily_flow.modules.bounty_ui import find, read
 from src.daily_flow.modules.map_travel import panel_open
-from src.daily_flow.modules.reward_ui import MENU
-from src.daily_flow.modules.training_reward_vision import f_prompt
+from src.daily_flow.modules.reward_types import MENU
+from src.daily_flow.key_vision import f_prompt
 
 CITY, AFFAIRS, MAP = '城中动向', '万能事务', '高危人员地图'
 TITLE_AREA = (20, 10, 520, 110)         # 页名；地图上是区名和「探索度」
@@ -136,6 +136,12 @@ def offer(frame, task):
     if '空闲行程' not in everything or '放弃' not in everything or len(claims) != 1 or prices not in ([10], [20]):
         return None
     return prices[0], claims[0]
+
+
+def give_up(frame, task):
+    """认得的领奖窗口里唯一的「放弃」在哪；窗口不对或不止一个时为 None。"""
+    points = [point for text, point in read(frame, task, OFFER_AREA) if text in ('放弃', '放弃领取') and point[1] > 640]
+    return points[0] if len(points) == 1 and offer(frame, task) else None
 
 
 def receipt(frame, task, coins):

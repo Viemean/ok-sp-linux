@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from src import tasks
 from src.daily_flow import activities
 from src.daily_flow.actions import ActionGateway, WindowLeaseManager
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
@@ -44,7 +45,7 @@ def failure():
     return module
 
 
-def load_activity():
+def load_activity(case):
     """用替身 OK 导入真实 ActivityTask；info_set 与 OK 一样写入 info。"""
     class Base:
         def __init__(self):
@@ -65,12 +66,20 @@ def load_activity():
     ok.og = NS(my_app=NS(ready=NS(emit=lambda frame, view: shown.append(view))))
     kit.icon = lambda name: name
     modules = {'ok': ok, 'ok.ui.qt.kit': kit}
-    with patch.dict(sys.modules, modules):
-        sys.modules.pop('src.tasks.BaseSPTask', None)
-        spec = importlib.util.spec_from_file_location('test_failure_activity', ROOT / 'src/tasks/ActivityTask.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    return module, modules, shown
+    # 只还原替身涉及的键。整表回滚会删掉执行期间首次导入的模块，
+    # 但父包和其他模块仍引用原对象，下次导入就会产生两份单例。
+    for name in (*modules, 'src.tasks.BaseSPTask'):
+        if name in sys.modules:
+            case.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+        else:
+            case.addCleanup(sys.modules.pop, name, None)
+    case.enterContext(patch.object(tasks, 'BaseSPTask', None, create=True))
+    sys.modules.update(modules)
+    sys.modules.pop('src.tasks.BaseSPTask', None)
+    spec = importlib.util.spec_from_file_location('test_failure_activity', ROOT / 'src/tasks/ActivityTask.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, shown
 
 
 class TaskDisabledException(Exception):
@@ -87,8 +96,7 @@ class CoffeeRunTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
         self.journal = ActionJournal(self.dir / 'daily-pending.json', self.dir / 'estate-pending.txt')
-        self.module, modules, self.shown = load_activity()
-        self.enterContext(patch.dict(sys.modules, modules))
+        self.module, self.shown = load_activity(self)
         self.enterContext(patch.object(self.module, 'ActionJournal', lambda: self.journal))
         self.enterContext(patch.object(self.module, 'acquire_window_lease', WindowLeaseManager().acquire))
         self.now = 0.
@@ -898,6 +906,9 @@ SITES = [
     ('modules/hotel_roster.py', '秒没有进展，停在「', '选人页 20 秒没有进展，停在「上阵2号位（第1排第5个）」。', 'TIMEOUT'),
     ('modules/hotel.py', '没有认出现在停在哪个画面', '没有认出现在停在哪个画面，去不了旅馆，已停止。请回到大世界再启动。', 'UNRECOGNIZED'),
     ('modules/hotel.py', '现在这场战斗不在旅馆里', '现在这场战斗不在旅馆里，已停止。请回到大世界再启动。', 'STOPPED'),
+    ('modules/hotel.py', '都没有打开。请先在游戏里点一下，看看是不是还没解锁。',
+     '点了几次「摩登时代层级」都没有打开。请先在游戏里点一下，看看是不是还没解锁。', 'STOPPED'),
+    ('modules/hotel.py', '」的进度，打开的却是「', '保留的是「窃语与秘辛」的进度，打开的却是「摩登时代」，没有续订。', 'CONFLICT'),
     ('modules/coffee_nav.py', '，已停止以免来回横移', '纠偏后咖啡柜台越过正前方（1→2），已停止以免来回横移', 'STOPPED'),
     ('modules/coffee_nav.py', '纠偏后咖啡柜台偏差增大', '纠偏后咖啡柜台偏差增大（1→2），已停止', 'STOPPED'),
     ('modules/coffee_nav.py', '次无进展', '纠偏连续 3 次无进展（1→2），已停止', 'STOPPED'),

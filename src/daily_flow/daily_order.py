@@ -5,26 +5,30 @@
 所以换先后不改变任何一项的做法。唯一有讲究的是足迹里有「向任意角色送出1份礼物」：
 默认先送礼再领足迹；用户把足迹拖到送礼前面，那一格要等下次再领。
 """
+from contextlib import contextmanager
 from time import monotonic
 
 from src.daily_flow.contracts import ModuleStatus
+from src.daily_flow.daily_catalog import DAILY, DEFAULT, EXTRAS, KEYS, MODULES
 
 KEY = '_执行顺序'
 shown = False  # 新界面的任务页接上时才为真。原版界面没有地方看和改先后，一律按默认的做，存下的留着不动
-# 模块 → 它在一键日常里的开关，按默认的先后写。历练模块自己的 config_key 是目标下拉框，开关另有其名。
-MODULES = {'estate': '城市地产', 'estate_assist': '地产协助', 'mail': '邮件', 'training': '自动历练',
-           'gift': '每日送礼', 'roam': '城中漫游/足迹', 'detective': '侦探行令'}
-DEFAULT = tuple(MODULES.values())
 
 # 正在做的那一项显示的话。历练导航里多是诊断句子，只挑看得懂的两句。
 _WALKING = ('走向历练入口', '走向奖励')
 _DOING = {'城市地产': '正在收取地产收益', '地产协助': '正在查看协助报告', '邮件': '正在领取邮件附件',
+          '声望奖励': '正在领取声望奖励', '成就奖励': '正在领取成就奖励',
           '自动历练': '正在历练', '每日送礼': '正在送礼', '城中漫游/足迹': '正在领取足迹奖励', '侦探行令': '正在领取行令奖励'}
 
 
 def arranged(config):
     """完整的先后：用户排过的在前，漏掉的按默认位置补回，不认识的和重复的不算。"""
-    saved = config.get(KEY) if config and shown else None
+    return stored_order(config) if shown else list(DEFAULT)
+
+
+def stored_order(config):
+    """读取保存的顺序，供方案编辑使用。原版界面的执行顺序仍由 arranged 决定。"""
+    saved = config.get(KEY) if config else None
     order = []
     for key in saved if isinstance(saved, (list, tuple)) else ():
         if isinstance(key, str) and key in DEFAULT and key not in order:
@@ -35,7 +39,12 @@ def arranged(config):
         if key not in order:  # 以后新增的项目，跟在默认顺序里它前面那一项后面
             before = next((k for k in reversed(DEFAULT[:index]) if k in order), None)
             order.insert(order.index(before) + 1 if before else 0, key)
-    return order
+    return grouped(order)
+
+
+def grouped(order):
+    """接着跑的任务总在日常项目后面，两边各自的先后不变。"""
+    return sorted(order, key=lambda key: key not in DAILY)
 
 
 def save(config, order):
@@ -68,7 +77,17 @@ class Round:
 
 
 def _shown(task):
-    return getattr(task, 'manual_daily', False) is True
+    return getattr(task, 'manual_daily', False) is True and not getattr(task, 'daily_aside', False)
+
+
+@contextmanager
+def aside(task):
+    """里面跑的不算进这一轮的进度：最后补领足迹和行令时，清单仍显示刚才的结果。"""
+    task.daily_aside = True
+    try:
+        yield
+    finally:
+        task.daily_aside = False
 
 
 def forget(task):
@@ -78,13 +97,16 @@ def forget(task):
 def follow(task, report, modules):
     if _shown(task):
         task.daily_report, task.daily_now = report, None
-        task.daily_round = Round(MODULES.get(module.module_id) for module in modules)
+        config = getattr(task, 'config', None) or {}
+        task.daily_round = Round([*(KEYS.get(module.module_id) for module in modules),
+                                  *(key for key in arranged(config) if key not in DAILY and config.get(key) is True)])
 
 
 def begin(task, module):
+    """module 是日常模块，或者接着跑的任务的编号。"""
     if _shown(task):
         task.daily_round.before = dict(getattr(task, 'info', None) or {})
-        task.daily_now = (MODULES.get(module.module_id), monotonic())
+        task.daily_now = (KEYS.get(getattr(module, 'module_id', module)), monotonic())
 
 
 def waiting(task, reason=''):
@@ -136,9 +158,12 @@ def progress(task):
             group, label, reason = words.NOT_STARTED, '未开始', ''
         else:
             group, label = words.status_label(result)
-            reason = '' if result.status is ModuleStatus.COMPLETED else words.display_reason(result)
-        key = MODULES.get(result.module_id)
-        out[key] = (states.get(group, 'fail'), f'{label}：{reason}' if reason else label, note.times.get(key, 0.))
+            reason = words.display_reason(result) if words.show_reason(result) else ''
+        key = KEYS.get(result.module_id)
+        text = f'{label}：{reason}' if reason else label
+        if result.module_id in EXTRAS and result.status is ModuleStatus.COMPLETED:
+            text = reason  # 「没有可接的悬赏」比「已完成」有用
+        out[key] = (states.get(group, 'fail'), text, note.times.get(key, 0.))
     if now:
         info = dict(getattr(task, 'info', None) or {})
         out[now[0]] = (('now', _news(now[0], info, note), monotonic() - now[1]) if running

@@ -35,7 +35,7 @@ class Doubt(FakeModule):
                             actions=1, returned_home=True, note='未看到到账')
 
 HAS_OK = all(importlib.util.find_spec(name) for name in ('ok', 'numpy', 'PySide6'))
-ESTATE, HELP, LETTER, TRAIN, PRESENT, ROAM, BADGE = order.DEFAULT
+ESTATE, HELP, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, BADGE = order.DAILY
 
 
 class Step:
@@ -56,19 +56,22 @@ class Step:
 
 
 def steps(log, **more):
-    numbers = dict(estate=10, estate_assist=11, mail=30, training=35, gift=38, roam=40, detective=50)
-    menus = {'mail', 'training', 'roam', 'detective'}  # 真实模块里能从主菜单接着做的
+    numbers = dict(estate=10, estate_assist=11, mail=30, reputation=31, achievement=32, training=35, gift=38, roam=40, detective=50)
+    menus = {'mail', 'reputation', 'achievement', 'training', 'roam', 'detective'}  # 真实模块里能从主菜单接着做的
     return [Step(name, number, log, menu=name in menus, **more.get(name, {})) for name, number in numbers.items()]
 
 
 def config(**more):
-    return {'自动执行授权': True, **{key: True for key in order.DEFAULT}, **more}
+    return {'自动执行授权': True, **{key: True for key in order.DAILY}, **more}
 
 
 def run(task, modules, errors=()):
     INTERRUPTIONS.clear()
     return DailyOrchestrator(task, modules, ActionGateway(task, NoPendingJournal()), config=task.config,
                              lease_manager=WindowLeaseManager(), propagate_exceptions=errors).run()
+
+
+MORE = [*order.EXTRAS.values()]     # 日常做完接着跑的，总排在最后
 
 
 def setUpModule():
@@ -100,25 +103,25 @@ class OrderTests(unittest.TestCase):
 
     def test_saved_order_is_completed_and_cleaned(self):
         self.assertEqual(order.arranged({order.KEY: [BADGE, BADGE, '已经没有的项目', ESTATE]}),
-                         [BADGE, ESTATE, HELP, LETTER, TRAIN, PRESENT, ROAM])
+                         [BADGE, ESTATE, HELP, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, *MORE])
         # 漏掉的（比如以后新增的）跟在默认顺序里它前面那一项后面
         self.assertEqual(order.arranged({order.KEY: [HELP, LETTER, ESTATE, ROAM, BADGE, PRESENT]}),
-                         [HELP, LETTER, TRAIN, ESTATE, ROAM, BADGE, PRESENT])
-        for some in permutations(order.DEFAULT, 3):
+                         [HELP, LETTER, REP, ACH, TRAIN, ESTATE, ROAM, BADGE, PRESENT, *MORE])
+        for some in permutations(order.DAILY, 3):
             full = order.arranged({order.KEY: list(some)})
-            self.assertEqual(sorted(full), sorted(order.DEFAULT))
+            self.assertEqual((sorted(full[:len(order.DAILY)]), full[len(order.DAILY):]), (sorted(order.DAILY), MORE))
             self.assertEqual([key for key in full if key in some], list(some))
 
     def test_save_round_trip_and_default_is_stored_empty(self):
         saved = {}
-        wanted = [LETTER, *[key for key in order.DEFAULT if key != LETTER]]
+        wanted = [LETTER, *[key for key in order.DAILY if key != LETTER], *MORE]
         self.assertEqual(order.save(saved, wanted), wanted)
         self.assertEqual(order.arranged(saved), wanted)
-        order.save(saved, order.DEFAULT)
+        order.save(saved, order.DAILY)
         self.assertEqual(saved[order.KEY], [])
 
     def test_modules_run_in_the_saved_order(self):
-        for wanted in (list(reversed(order.DEFAULT)), [ROAM, ESTATE, BADGE, LETTER, PRESENT, HELP, TRAIN]):
+        for wanted in (list(reversed(order.DAILY)), [ROAM, ESTATE, BADGE, LETTER, REP, ACH, PRESENT, HELP, TRAIN]):
             with self.subTest(wanted=wanted):
                 log, saved = [], config()
                 order.save(saved, wanted)
@@ -129,16 +132,16 @@ class OrderTests(unittest.TestCase):
     def test_menu_handover_follows_the_new_neighbour(self):
         # 只有后面那一项能从主菜单接着做，才留在主菜单
         log, saved = [], config()
-        order.save(saved, [LETTER, ESTATE, ROAM, BADGE, TRAIN, PRESENT, HELP])
+        order.save(saved, [REP, ACH, LETTER, ESTATE, ROAM, BADGE, TRAIN, PRESENT, HELP])
         run(SimpleNamespace(config=saved), order.apply(steps(log), saved))
-        self.assertEqual(dict(log), dict(mail=False, estate=False, roam=True, detective=True, training=False,
+        self.assertEqual(dict(log), dict(reputation=True, achievement=True, mail=False, estate=False, roam=True, detective=True, training=False,
                                          gift=False, estate_assist=False))
 
     def test_disabled_items_are_still_left_out(self):
         log, saved = [], config(**{LETTER: False, HELP: False})
-        order.save(saved, reversed(order.DEFAULT))
+        order.save(saved, reversed(order.DAILY))
         run(SimpleNamespace(config=saved), order.apply(steps(log), saved))
-        self.assertEqual([order.MODULES[name] for name, _ in log], [BADGE, ROAM, PRESENT, TRAIN, ESTATE])
+        self.assertEqual([order.MODULES[name] for name, _ in log], [BADGE, ROAM, PRESENT, TRAIN, ACH, REP, ESTATE])
 
 
 class LockTests(Fixture):
@@ -148,7 +151,7 @@ class LockTests(Fixture):
                 self.addCleanup(INTERRUPTIONS.clear)
                 INTERRUPTIONS.clear()
                 saved = {'自动执行授权': True}
-                order.save(saved, [first, *[key for key in order.DEFAULT if key != first]])
+                order.save(saved, [first, *[key for key in order.DAILY if key != first]])
                 task = SimpleNamespace(config=saved, recover_daily=lambda *_: 'home')
                 mail, gift = Doubt(MAIL, '邮件'), Doubt(GIFT, '每日送礼')
                 gift.config_key, mail.config_key = PRESENT, LETTER
@@ -179,7 +182,7 @@ class ProgressTests(unittest.TestCase):
                         training=dict(status=ModuleStatus.FAILED, note='没有找到入口')))
         now = seen['now']
         self.assertEqual({key: value[0] for key, value in now.items()},
-                         {ESTATE: 'done', LETTER: 'skip', TRAIN: 'fail', PRESENT: 'now', ROAM: 'wait', BADGE: 'wait'})
+                         {ESTATE: 'done', LETTER: 'skip', REP: 'done', ACH: 'done', TRAIN: 'fail', PRESENT: 'now', ROAM: 'wait', BADGE: 'wait'})
         self.assertEqual(now[ESTATE][1], '已完成')
         self.assertIn('没有新邮件', now[LETTER][1])
         self.assertIn('失败：', now[TRAIN][1])
@@ -193,7 +196,7 @@ class ProgressTests(unittest.TestCase):
         task.running = False
         shown = order.progress(task)
         rows = {key.removeprefix('结果 · '): value for key, value in result_rows(report)}
-        for name in (ESTATE, LETTER, TRAIN, PRESENT, ROAM, BADGE):
+        for name in (ESTATE, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, BADGE):
             self.assertEqual(shown[name][1], rows[name])
         self.assertEqual(shown[ROAM][0], 'fail')
         self.assertNotIn(HELP, shown)
@@ -239,7 +242,7 @@ class ProgressTests(unittest.TestCase):
 
     def test_before_the_first_item_everything_waits(self):
         task = self.task()
-        self.assertEqual(set(order.progress(task)), set(order.DEFAULT) - {HELP})
+        self.assertEqual(set(order.progress(task)), set(order.DAILY) - {HELP})
         self.assertEqual({value[0] for value in order.progress(task).values()}, {'wait'})
         task.running = False
         self.assertEqual(order.progress(task), {})
@@ -274,15 +277,16 @@ class DailyTaskTests(unittest.TestCase):
 
     def test_default_matches_the_real_modules(self):
         from src.tasks import DailyUnifiedTask as entry
-        real = [entry.EstateModule, entry.estate_assist.EstateAssistModule, entry.MailModule, entry.DailyTraining,
+        real = [entry.EstateModule, entry.estate_assist.EstateAssistModule, entry.MailModule,
+                entry.ReputationModule, entry.AchievementModule, entry.DailyTraining,
                 entry.gift.GiftModule, entry.RoamModule, entry.DetectiveModule]
         real.sort(key=lambda module: module.order)
-        self.assertEqual(tuple(order.MODULES[module.module_id] for module in real), order.DEFAULT)
+        self.assertEqual(tuple(order.MODULES[module.module_id] for module in real), order.DAILY)
         self.assertEqual(entry.training_run.training_options.AUTO, TRAIN)
         for module in real:
             if module is not entry.DailyTraining:
                 self.assertEqual(module.config_key, order.MODULES[module.module_id])
-        for key in order.DEFAULT:
+        for key in order.DAILY:
             self.assertIn(key, self.task.default_config)
 
     def test_hidden_setting_and_built_modules(self):
@@ -292,14 +296,14 @@ class DailyTaskTests(unittest.TestCase):
         with patch('src.tasks.DailyUnifiedTask.load_local_profiles', return_value={}):
             plain = self.task.build_modules()
             self.assertEqual([m.order for m in plain], sorted(type(m).order for m in plain))
-            order.save(self.task.config, [BADGE, *[key for key in order.DEFAULT if key != BADGE]])
+            order.save(self.task.config, [BADGE, *[key for key in order.DAILY if key != BADGE]])
             moved = sorted(self.task.build_modules(), key=lambda module: module.order)
         self.assertEqual(moved[0].module_id, 'detective')
         self.assertEqual([m.module_id for m in moved[1:]], [m.module_id for m in plain[:-1]])
 
     def test_skipped_training_is_reported_at_its_own_place(self):
         from src.tasks import DailyUnifiedTask as entry
-        order.save(self.task.config, [TRAIN, *[key for key in order.DEFAULT if key != TRAIN]])
+        order.save(self.task.config, [TRAIN, *[key for key in order.DAILY if key != TRAIN]])
         self.task.config[TRAIN] = True
         done = [ModuleResult('estate', ModuleStatus.COMPLETED, ESTATE, returned_home=True),
                 ModuleResult('mail', ModuleStatus.COMPLETED, LETTER, returned_home=True)]

@@ -26,6 +26,10 @@ MAX_OFFSET = 14 * 3600
 # 只有模块、动作、页面和目标都对得上，才能把记录移出全局保护。
 _CLAIMS = {
     'mail': {('reward_mail', 'mail_all'), ('reward_mail', 'mail_claim')},
+    'reputation': {('reward_menu', 'rep_entry'), ('menu_second', 'menu_back'),
+                   ('reward_reputation', 'rep_level'), ('reward_reputation', 'rep_claim')},
+    'achievement': {('reward_menu', 'menu_arrow'), ('menu_second', 'achievement_entry'),
+                    ('menu_second', 'menu_back'), ('reward_achievement', 'achievement_claim')},
     'signin': {('reward_sign', 'signin_claim'), ('reward_events', 'calendar_claim')},
     'roam': {('reward_roam', 'roam_claim'), ('reward_roam', 'footprint_claim')},
     'detective': {('pass_track', 'pass_track_claim'), ('pass_tasks', 'pass_tasks_claim')},
@@ -35,6 +39,7 @@ _OPERATIONS = {
     'training': {('training_reward', 'single', 'training_confirm'), ('training_reward', 'double', 'training_confirm'),
                  ('training_restart', 'result', 'training_retry'), ('energy_potion', 'amount', 'energy_confirm')},
     'hotel': {('hotel_reward', 'result', '单倍领取'), ('hotel_reward', 'result', '双倍领取')},
+    'hotel_perks': {('activate', '会员特权', '激活')},
     'riding': {('riding_reward', 'result', 'riding_claim')},
     'street': {('street_reward', 'result', 'street_claim')},
     'vine': {('vine_reward', 'result', 'vine_claim')},
@@ -74,11 +79,11 @@ def valid_time(value) -> bool:
 
 
 def is_vine_shop_record(record) -> bool:
-    """局内红藤商店的升级或出售记录（可迁移到红藤商店作用域）。"""
+    """局内红藤商店的购买、出售或更换记录（可迁移到红藤商店作用域）。"""
     return (isinstance(record, dict) and record.get('module_id') == 'vine'
             and record.get('expected_page') == 'shop'
             and (record.get('action_id'),record.get('target_key')) in (
-                ('shop_upgrade','vine_upgrade'),('shop_sell','vine_sell'))
+                ('shop_upgrade','vine_upgrade'),('shop_sell','vine_sell'),('shop_refresh','vine_refresh'))
             and isinstance(record.get('token'), str)
             and record['token'].startswith('vine:'+record['action_id']+':'))
 

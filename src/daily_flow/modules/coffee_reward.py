@@ -5,10 +5,11 @@
 from dataclasses import dataclass
 import re
 
+from src.daily_flow import reward_budget
 from src.daily_flow.contracts import ActionPlan
-from src.daily_flow.modules.vine_reward import NOT_SUBMITTED, Claim
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.reward_budget import claim_allowed, idle_limit
+from src.daily_flow.reward_result import NOT_SUBMITTED, Claim
 from src.daily_flow.window_retry import WindowRetry, read_guarded
 
 COSTS = 4, 6, 15, 20    # 各关领奖要的空闲行程，每点换 1000 古董币
@@ -70,6 +71,22 @@ def result_view(frame, task, hit):
                 'exit': exit_point, 'layout': kind}
 
 
+def _price(frame, task, layout):
+    kind, claim, _, _ = layout
+    dx = 0 if kind == 'three' else claim[0]-1298
+    # 分行取字，避开右侧指针与 1/1 上方的宝箱花纹。
+    words = ''.join(_read(frame, task, 1190+dx, 900, 1384+dx, 953))  # 小窗口里两段字常连成一个词
+    return next((n for n in COSTS if words == f'消耗:{n}'), None)
+
+
+def price(frame, task, hit):
+    """结算页上是哪一档价格，只用来认关，不用来领奖。单独一个数字偶尔读不出来，那就看奖励数量，每点 1000。"""
+    layout = _layout(frame, task, hit)
+    if layout and layout[1]:
+        amount = _read(frame, task, 895, 705, 1034, 768)
+        return _price(frame, task, layout) or next((n for n in COSTS if amount == (str(n*1000),)), None)
+
+
 def balance(frame, task):
     words = _read(frame, task, 1735, 29, 1843, 91)
     found = len(words) == 1 and re.fullmatch(r'([0-9]{1,3})/300', words[0])
@@ -96,9 +113,7 @@ def read_reward(frame, task, hit, *, why=None):
         if not 968 <= claim[1] <= 1010:
             return miss('领取按钮位置')
         dx = 0 if kind == 'three' else claim[0]-1298
-        # 分行取字，避开右侧指针与 1/1 上方的宝箱花纹。
-        price = ''.join(_read(frame, task, 1190+dx, 900, 1384+dx, 953))  # 小窗口里两段字常连成一个词
-        cost = next((n for n in COSTS if price == f'消耗:{n}'), None)
+        cost = _price(frame, task, layout)
         if cost is None:
             return miss('领取价格')
         if energy < cost:
@@ -181,6 +196,13 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
         return Claim(0, NOT_SUBMITTED, None, missing)
     if not allowed():
         return 0
+    shared = reward_budget.shared_resource(task, 'idle_trip')
+    if shared is not None and shared.available(balance=before.energy, authorized=budget) < before.cost:
+        reason = shared.blocked(before.cost, balance=before.energy, authorized=budget)
+        if not shared.exhausted(before.cost, before.energy):
+            return Claim(0, NOT_SUBMITTED, None, reason)
+        task._coffee_last_energy = before.energy
+        return Claim(0, NOT_SUBMITTED, 'shared_budget', reason)
     plan = ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',
                       f'空闲行程 {before.energy} → {before.energy-before.cost}，获得道具 {before.cost*1000}',
                       mutating=True)
@@ -192,7 +214,12 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
             check()
             if not allowed():
                 raise RuntimeError('咖啡领取次数或剩余行程无效')
+            if shared is not None and (reward_budget.shared_resource(task, 'idle_trip') is not shared or shared.pending != token):
+                raise RuntimeError('咖啡领奖共享预算已变化')
 
+        if shared is not None and not shared.begin(token, before.cost, balance=before.energy, authorized=budget):
+            reason = shared.blocked(before.cost, balance=before.energy, authorized=budget)
+            raise RuntimeError(reason or '咖啡领奖记录未能绑定共享预算')
         input_guard()
         native.click_client('coffee_claim', before.point, input_guard)
         previous = None
@@ -201,6 +228,8 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
             after = observe()
             if verified(before, after):
                 if after == previous:
+                    if shared is not None and not shared.confirm(token, balance=after.energy, verified=True):
+                        raise RuntimeError('空闲行程扣减与共享预算不符')
                     scope.confirm(token, plan.expected_effect)
                     task._coffee_last_energy = after.energy
                     return before.cost

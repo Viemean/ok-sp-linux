@@ -225,6 +225,8 @@ def build_page(store=None, parent=None):
                                 '点一下格子可以改，按住能拖动换位置，右上角的「?」表示没亮就跳过。'
                                 '点两格中间可以连起来（合轴）：紧跟上一步按，不等它放完。',
                                 'secondary', word_wrap=True))
+            top.addWidget(Label('游戏的操作模式：自己打用经典、简化都行；程序打用简化，用经典时化解和闪避要你自己按。',
+                                'secondary', word_wrap=True))
             page.addLayout(top)
             page.addWidget(self._head())
             self.empty = self._empty()
@@ -387,6 +389,12 @@ def build_page(store=None, parent=None):
             return card
 
         # 数据 --------------------------------------------------------------
+        def showEvent(self, event):
+            super().showEvent(event)
+            # 工坊另存的轴直接写进同一个目录。回到这页时补进列表，正在用的那条不变（#378）。
+            if [self.names.itemText(i) for i in range(self.names.count())] != self.store.names():
+                self.reload()
+
         def reload(self):
             names = self.store.names()
             self._loading = True

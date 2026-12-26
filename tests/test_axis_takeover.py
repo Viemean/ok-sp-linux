@@ -52,7 +52,7 @@ class Fight(Sim):
     def play(self, who, key):
         """这个键在游戏里的作用。"""
         self.touched = self.now
-        if key in ('left', 'lmb', 'w'):
+        if key in ('left', 'lmb', 'rmb', 'w'):
             return
         slot, works = self.slot, True
         if key in '1234':
@@ -167,7 +167,7 @@ class Fight(Sim):
                     (assist, 'acquire_window_lease', lambda: nullcontext(SimpleNamespace(assert_valid=lambda: None))),
                     (assist.qte, 'unfinished', lambda _: False), (combat.qte, 'find', lambda _: None),
                     (combat, 'AttackHold', lambda: hold(timer_factory=self.timer)), (combat, 'frame_hit', lambda *_: None),
-                    (combat, 'Player', lambda *_, **__: SimpleNamespace(step=self.state, clock=True)),
+                    (combat.Player, 'step', lambda *_: self.state()),
                     (combat.fight_icon, 'simple_mode', lambda _: True), (module, 'chosen', lambda: (found, '')),
                     (module, 'ActionJournal', lambda: SimpleNamespace(assert_clear=lambda: None)),
                     (module.axis_overlay, 'show', lambda _: None), (module.axis_overlay, 'hide', lambda: None),
@@ -189,7 +189,7 @@ class Fight(Sim):
 
     def wait_clear(self, guard, **_):
         """和真的一样：玩家按着鼠标或 Shift 时，程序的键先等着。"""
-        while self.mine & {'lmb', 'shift'}:
+        while self.mine & {'lmb', 'rmb', 'shift'}:
             self.advance(self.now+.08)
             guard()
 
@@ -292,7 +292,7 @@ class TakeOverTests(unittest.TestCase):
         self.assertLess(self.check(TWO, ('w', 3., .5), wants=['程序e@1', '程序2@1']).times[1], 5)
 
     def test_one_step_click_or_dodge_does_not_stop_the_program(self):
-        self.assertEqual(Fight(TWO, ('w', 2., .08), ('shift', 3.6, .08), ('lmb', 5.5, .08)).yields, 1)  # 只有最后结束那一次
+        self.assertEqual(Fight(TWO, ('w', 2., .08), ('shift', 3.6, .08), ('rmb', 4.5, .08), ('lmb', 5.5, .08)).yields, 1)  # 只有最后结束那一次
 
     def test_one_press_only_counts_here(self):
         with patch('src.linux_overlay_host.is_game_foreground', return_value=True):

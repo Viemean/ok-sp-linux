@@ -5,21 +5,22 @@ from ok.task.exceptions import FinishedException, TaskDisabledException
 from ok.ui.qt.kit import icon
 
 from src.daily_flow.actions import ActionGateway
-from src.daily_flow import battle_mode, daily_order
+from src.daily_flow import battle_mode, daily_order, extras, reward_budget
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.local_profile import load_local_profiles
 from src.daily_flow.modules.estate import EstateModule
 from src.daily_flow.modules.detective import DetectiveModule
 from src.daily_flow.modules import estate_assist, gift, gift_plan
 from src.daily_flow.modules.mail import MailModule
+from src.daily_flow.modules.menu_rewards import AchievementModule, ReputationModule
 from src.daily_flow.modules.roam import RoamModule
 from src import task_settings
 from src.daily_flow.modules import combat, energy_refill, training_run
 from src.daily_flow.modules.daily_training import DailyTraining
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
-from src.daily_flow.report import (HEADLINE, PENDING_ROW, RESULT_COUNTS, RESULT_PREFIX, insert_skipped, report_failure,
-                                   result_rows)
+from src.daily_flow.report import (HEADLINE, PENDING_ROW, RESULT_COUNTS, RESULT_PREFIX, display_reason, insert_skipped,
+                                   report_failure, result_rows)
 
 
 # 弹窗或失焦后等待窗口恢复的上限（秒）。超时则停止后续自动输入。
@@ -32,6 +33,41 @@ def migrate_config(raw, config):
     return training_run.migrate_daily(raw, config)
 
 
+def preview(daily, config, shared, estimate):
+    """只读单项配置，按已授权次数与最贵档位估算。没有游戏余额时只展示上界。"""
+    from src.daily_flow.modules import coffee_reward, vine_reward, street_hunt, hotel_reward, hotel_special
+
+    energy = shared.energy
+    cost = estimate.cost or 1
+    maximum = min(estimate.max_energy, energy.limit // cost * cost)
+    total = 0
+    for key in extras.chosen(config):
+        other = extras.task_of(daily, key)
+        if other is None:
+            continue
+        settings = other.config
+        count = settings.get('领取次数', 0)
+        if key == '希尔伯特旅馆' and settings.get(hotel_special.CFG_CLAIM_REWARD) is True:
+            runs = settings.get('刷取次数', 1)
+            multiple = settings.get(hotel_special.CFG_REWARD_MULT, hotel_special.REWARD_MULT_SINGLE)
+            if type(runs) is int and 1 <= runs <= 99 and multiple in hotel_reward.BUTTONS:
+                fee = hotel_reward.BUTTONS[multiple][0]
+                maximum = min(energy.limit, maximum + min(2 * runs, energy.limit // fee) * fee)
+        elif key == '速清空闲行程':
+            total += reward_budget.idle_limit(settings) * coffee_reward.COST
+        elif key == '自动刷狼人':
+            total += street_hunt.settings(settings).claims * street_hunt.DEAREST
+        elif key in ('咖啡工坊', '红藤秘弈') and type(count) is int and 0 <= count <= 10:
+            total += count * (coffee_reward.COST if key == '咖啡工坊' else vine_reward.COST)
+    if energy.journal_locked:
+        maximum = 0
+    yield f'精力上限 {energy.limit}，预留 {energy.reserve}，预计最多消耗 {maximum}'
+    trip = shared.idle_trip
+    if trip.journal_locked:
+        total = 0
+    yield f'空闲行程上限 {trip.limit}，预留 {trip.reserve}，预计最多消耗 {min(total, trip.limit)}'
+
+
 class DailyUnifiedTask(BaseSPTask):
     manual_daily = True
 
@@ -40,17 +76,21 @@ class DailyUnifiedTask(BaseSPTask):
         self.icon = icon('scan')
         self.name = '一键日常'
         self.description = '从大世界或主菜单开始。历练默认关闭，开启并授权后才消耗精力。按启停热键停止（默认 F9）。'
-        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
+        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、声望奖励、成就奖励、历练、每日送礼、城中漫游/足迹和侦探行令。'
                              '地产协助默认关闭；开启后领取完成的协助，让原来的人接着去，再给空着的地产派角色，不花东西。'
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
                              '历练默认关闭；开启后按分类选择直达副本，另行授权才消耗精力。默认最高已解锁难度、单倍 30 精力，'
                              '可选双倍 60。不设固定场数：按实际余额、领取倍率、剩余预算和预留精力逐场决定，'
                              '每场结算核验后才继续。运行开始时显示本轮预计最多消耗。'
+                             '还可以勾上旅馆、咖啡、红藤、刷狼人、悬赏和速清空闲行程：日常做完后依次接着跑，'
+                             '用它们各自的设置，做完退回大世界，最后再领一次足迹和行令。这几项默认都关闭。'
                              '窗口失焦、遮挡、手动操作或按启停热键（默认 F9）时停止并松开按键。')
         self.default_config.update({
             '城市地产': True,
             estate_assist.ENABLED: False,
             '邮件': True,
+            '声望奖励': True,
+            '成就奖励': True,
         })
         training_run.configure(self, daily=True)
         self.default_config.update({
@@ -61,20 +101,24 @@ class DailyUnifiedTask(BaseSPTask):
             '城中漫游/足迹': True,
             '侦探行令': True,
             **gift_plan.DEFAULTS,
+            **reward_budget.DEFAULTS,
+            **dict.fromkeys(extras.TASKS, False),
             '保存执行报告': True,
             TIMEOUT: 600,
             daily_order.KEY: [],
         })
         self.config_type[TIMEOUT] = {'min': 60, 'max': 3600}
         self.config_type.update(gift_plan.CONFIG_TYPE)
+        self.config_type.update(reward_budget.CONFIG_TYPE)
         task_settings.arrange(
             self, [training_run.training_options.AUTO],
             ['城市地产', estate_assist.ENABLED,
-             '邮件', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
-             combat.OPTIONAL['dodge'], combat.FINISH, '保存执行报告', training_run.RATE, training_run.BUDGET,
-             training_run.RESERVE, energy_refill.LIMIT, TIMEOUT],
-            descriptions={**combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
-                          **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS},
+             '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
+             combat.OPTIONAL['dodge'], combat.FINISH, *extras.TASKS, '保存执行报告', training_run.RATE, training_run.BUDGET,
+             training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, TIMEOUT],
+            descriptions={reward_budget.ENABLED: reward_budget.DESCRIPTION,
+                          **combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
+                          **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS, **extras.DESCRIPTIONS},
             tips=combat.TIPS)
 
     def load_config(self):
@@ -85,10 +129,15 @@ class DailyUnifiedTask(BaseSPTask):
         try:
             profiles = load_local_profiles()
         except ValueError as error:
-            self.log_warning(f'本地配置无效，邮件、漫游和行令不运行：{error}', screenshot=False)
+            self.log_warning(f'本地配置无效，邮件、声望奖励、成就奖励、漫游和行令不运行：{error}', screenshot=False)
             profiles = {}
         config = getattr(self, 'config', None) or self.default_config
-        self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
+        estimate = training_run.estimate(config, daily=True)
+        shared = getattr(self, 'shared_budget', None)
+        if shared is not None:
+            for name, line in zip(('共享精力预览', '共享行程预览'), preview(self, config, shared, estimate)):
+                self.info_set(name, line)
+        self.info_set(training_run.ESTIMATE, ('单项上限，仍受共享预算限制。' if shared else '') + estimate.text())
         target = training_run.training_options.selected(config, daily=True)
         self._build_skips = []
         if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
@@ -104,6 +153,8 @@ class DailyUnifiedTask(BaseSPTask):
             EstateModule(),
             estate_assist.EstateAssistModule(),
             MailModule(profiles.get('mail')),
+            ReputationModule(profiles.get('reputation')),
+            AchievementModule(profiles.get('achievement')),
             *([DailyTraining(target)] if target != training_run.OFF else []),
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
@@ -124,6 +175,9 @@ class DailyUnifiedTask(BaseSPTask):
     def check_runtime(self):
         self.check_exit_policy()
         self.executor.check_enabled()
+        shared = getattr(self, 'shared_budget', None)
+        if shared is not None:
+            shared.check(self.config)
 
     def prepare_daily(self, lease, journal):
         self._daily_simple_confirmed = False
@@ -152,7 +206,8 @@ class DailyUnifiedTask(BaseSPTask):
         native = self.executor.interaction.foreground_input()
         try:
             driver = NativeRewardDriver(native, self, lease, gateway, allowed_actions=())
-            read = NativeReader(self, driver, Profile(execution_scope=PC), mode)
+            read = NativeReader(self, driver, Profile(execution_scope=PC), mode,
+                                page_reader=getattr(next_module, 'page_reader', None))
             previous = None
             # 首轮加三轮只读复核，保留同一窗口和独立新帧检查。
             from src.daily_flow.window_retry import INTERRUPTIONS
@@ -204,9 +259,12 @@ class DailyUnifiedTask(BaseSPTask):
         config.setdefault('侦探行令', False)
         config.setdefault(gift_plan.ENABLED, False)
         config.setdefault(estate_assist.ENABLED, False)
+        self.shared_budget = reward_budget.SharedBudget.start(config)
         self.check_runtime()
         self._daily_simple_confirmed = False
         journal = ActionJournal()
+        if self.shared_budget is not None:
+            self.shared_budget.check_records(journal)
         gateway = ActionGateway(self, journal)
         self.clear_results()
         modules = self.build_modules()
@@ -218,6 +276,14 @@ class DailyUnifiedTask(BaseSPTask):
         for skipped in getattr(self, '_build_skips', ()):
             order = daily_order.place(training_run.training_options.AUTO, config, DailyTraining.order)
             insert_skipped(report, skipped, order, orders)
+        more = extras.chosen(config)
+        if more and extras.run(self, report, more):
+            self.claim_again(config, report)
+        if self.shared_budget is not None:
+            self.shared_budget.check_records(journal)
+            for name, note in zip(('共享精力结算', '共享行程结算'), self.shared_budget.summary()):
+                report.notes.append(note)
+                self.info_set(name, note)
         self.show_results(report)
         try:
             if config.get('保存执行报告', True):
@@ -231,11 +297,39 @@ class DailyUnifiedTask(BaseSPTask):
             self.info_set('任务结果', report.summary())
             og.my_app.ready.emit(None, report.to_observation())
 
+    def claim_again(self, config, report):
+        """接着跑的任务也会推进足迹和行令，最后再领一次。没有新的可领时，保留前面那次的结果；没领成时两次都写明。"""
+        modules = [module for module in self.build_modules() if module.module_id in ('roam', 'detective')
+                   and config.get(daily_order.MODULES[module.module_id]) is True]
+        if not modules:
+            return
+        with daily_order.aside(self):
+            again = DailyOrchestrator(self, modules, ActionGateway(self, ActionJournal()), config=config,
+                                      propagate_exceptions=(FinishedException, TaskDisabledException)).run()
+        fine = ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK
+        earlier = {module.module_id for module in report.modules if module.status in fine}
+        for module in again.modules:
+            if module.status not in (*fine, ModuleStatus.UNCERTAIN) and module.module_id in earlier:
+                module.status, module.note = ModuleStatus.PARTIAL, f'前面已经领过，最后再领一次没有做成：{display_reason(module)}'
+        report.modules += [module for module in again.modules if module.status is not ModuleStatus.SKIPPED_NO_WORK]
+        report.notes += again.notes
+        report.action_count += again.action_count
+        report.verified_count += again.verified_count
+        report.returned_home, report.returned_menu = again.returned_home, again.returned_menu
+        report.pending = report.pending or again.pending
+        status = report.overall_status
+        if again.pending:
+            status = again.overall_status
+        elif status == 'completed' and again.overall_status != 'completed':
+            status = 'not_returned' if again.overall_status == 'not_returned' else 'partial'
+        report.finish(status)
+
     def clear_results(self):
         """去掉上一轮的逐项结果，避免本轮未出现的项目残留。"""
         info = getattr(self, 'info', None)
         if isinstance(info, dict):
-            for key in [key for key in info if key in (HEADLINE, RESULT_COUNTS, PENDING_ROW, *estate_assist.RESULTS)
+            for key in [key for key in info if key in (HEADLINE, RESULT_COUNTS, PENDING_ROW, *estate_assist.RESULTS,
+                                                      '共享精力预览', '共享行程预览', '共享精力结算', '共享行程结算')
                         or str(key).startswith(RESULT_PREFIX)]:
                 del info[key]
         daily_order.forget(self)

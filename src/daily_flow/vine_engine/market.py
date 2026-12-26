@@ -3,7 +3,7 @@
 """Shop allowlist. Never buy seals or click an unrecognised offer."""
 import re
 from .strategy import names
-WEIGHTS={'二进之冠':13,'双射之冠':16,'同盟':12,'苦修':13,'节俭':14,'加冕':13,'饱和集':10,'穷途之冠':12,
+WEIGHTS={'弃子之冠':11,'二进之冠':13,'双射之冠':16,'同盟':12,'苦修':13,'节俭':14,'加冕':13,'饱和集':10,'穷途之冠':12,
 '公信之冠':15,'孤行之冠':15,'稳定结构':13,'好事之徒':13,'镜中之冠':10,'同乐之冠':10,'众者之冠':9,'流淌之冠':9,
 '奇巧之冠':8,'白银生长':10,'群像':6,
 '辐射':9,'同谋':10,'上流阶层':9,'孪生之冠':11,'双子之冠':8,'最后一战':10,
@@ -13,10 +13,10 @@ LAGER={'孤独拉格':('散证',10,2),'完美拉格':('族中秘闻',40,5),'四�
 '琥珀拉格':('成对',15,2),'双料拉格':('双发',20,2),'同心拉格':('同族',15,3),
 '五月拉格':('连环',30,3),'三花拉格':('三方',20,2),'烟熏拉格':('三二互证',25,3)}
 
-def affordable(w,cost,money,rec,count=True):
+def affordable(w,cost,money,rec,count=True,*,last=False):
     """Buy rule shared by pilot.shop and the simulator. cost 99 = price unread."""
     if cost>money or not 1<=cost<=18:return False
-    if money-cost<5 and w<10:return False  # keep a small reserve except for strong cards
+    if not last and money-cost<5 and w<10:return False  # keep a small reserve except for strong cards
     return not (rec and not count)  # a knower only when the 知情者 x/y count is on screen
 
 
@@ -43,8 +43,9 @@ def rate(st, n, desc):
         rec=None
     elif n in weights and n not in held and slots>0 and not (st.get('no_face') and n in ('加冕','上流阶层','首秀','安可','群像')):  # these need J/Q/K in the deck
         # 辐射使全部打出牌计分，与依赖未计分牌的知情者互斥
-        if n in ('二进之冠','孤行之冠','稳定结构') and '辐射' in held:return None
-        if n=='辐射' and held & {'二进之冠','孤行之冠','稳定结构'}:return None
+        if n in ('二进之冠','弃子之冠','孤行之冠','稳定结构') and '辐射' in held:return None
+        if n=='辐射' and held & {'二进之冠','弃子之冠','孤行之冠','稳定结构'}:return None
+        if n=='弃子之冠' and '每有1张不计分的传闻+20传闻' not in desc:return None
         w=weights[n]
         rec=dict(id={'穷途之冠':'qiongtu','同盟':'alliance','辐射':'radiate','苦修':'kuxiu'}.get(n,'named'),name=n)
         if n=='好事之徒':rec['blue']=20;rec['mult']=1.0

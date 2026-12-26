@@ -15,6 +15,7 @@ from src.daily_flow.journal import (ARCHIVE_DIR_NAME, PendingArchiveError, archi
                                     KEPT, blocking_records, classify_block, list_pending_records, read_error_text)
 from src.daily_flow.failure import ResultView
 from src.daily_flow.report import record_summary
+from src.daily_flow.roam_topup import advise_from_observation
 
 PENDING_LINK = 'ok-sp:pending-records'
 DETAIL_LINK, COPY_LINK = 'ok-sp:toggle-detail', 'ok-sp:copy-detail'  # #149：展开、复制脱敏详情
@@ -146,10 +147,10 @@ class PendingWatch(QObject):
         QTimer.singleShot(0, self.check)
 
     def lease_busy(self) -> bool:
-        from src.daily_flow.actions import default_lease_manager
+        from src.daily_flow.window_lease import default_lease_manager
         manager = self.lease_manager or default_lease_manager()
         # 只读查看，不去取租约，避免恰好与任务启动争抢。
-        return getattr(manager, '_owner', None) is not None
+        return manager.held
 
     def check(self):
         if self.lease_busy():
@@ -753,6 +754,7 @@ class Overview(QTextEdit):
                                      | Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.setStyleSheet('QTextEdit {background:#ffffff;color:#203041;border:1px solid #d9e0e6;padding:5px;}')
         self.pending_journal = None  # 测试用；默认读取 configs 下的记录
+        self.resume_store = None     # 测试用；默认只读检查 configs/daily-resume.json（无文件时不展示）
         self._result, self._expanded, self._copied = None, False, False
 
     def mouseReleaseEvent(self, event):
@@ -798,6 +800,19 @@ class Overview(QTextEdit):
             lines.append('<p>' + escape(result.detail).replace('\n', '<br>') + '</p>')
         return lines
 
+    def _resume_preview_html(self) -> str:
+        """结果页只读断点恢复预览（#376）：无断点文件时不显示，存在时只读展示且绝不自动开跑。"""
+        from src.daily_flow.daily_resume import CheckpointStore, DEFAULT_CHECKPOINT_PATH
+        from src.daily_resume_dialog import format_resume_html, inspect_resume, journal_for
+
+        store = self.resume_store or CheckpointStore(DEFAULT_CHECKPOINT_PATH)
+        if not store.exists():
+            return ''
+        journal = self.pending_journal if self.pending_journal is not None else journal_for(store.path)
+        model = inspect_resume(store, journal=journal)
+        html = format_resume_html(model)
+        return '<hr>' + html if html else ''
+
     def _pending_entry(self):
         return (f'<p><a href="{PENDING_LINK}">{PENDING_ENTRY}</a>　'
                 '<small>先在游戏内核对结果；归档只移走记录，不代表到账。</small></p>')
@@ -814,6 +829,19 @@ class Overview(QTextEdit):
     def show_observation(self, result):
         self._result, self._expanded, self._copied = result, False, False
         self._show(result)
+
+    def _footprint_advice_html(self, result, *, pending: bool = False) -> str:
+        """在结果展示中附加只读足迹缺口建议（#377）：只复用已有只读数据，不推测未知进度，不启用消费补做。"""
+        advice = advise_from_observation(result, pending=pending)
+        if advice is None:
+            return ''
+        parts = [f'<p><b>足迹缺口建议（只读）</b><br>{escape(advice.summary)}']
+        for line in advice.suggestions:
+            parts.append(f'<br>· {escape(line)}')
+        if advice.note:
+            parts.append(f'<br><small>{escape(advice.note)}</small>')
+        parts.append('</p>')
+        return '<hr>' + ''.join(parts)
 
     def _show(self, result):
         if isinstance(result, ResultView) and result.page != '一键日常':  # 独立活动（#149）
@@ -858,6 +886,9 @@ class Overview(QTextEdit):
                              + (f'<br>{escape(hints[row.name])}' if row.name in hints else '') + '</p>')
             if not_started:
                 lines.append(f'<p><b>未开始（{len(not_started)} 项）</b><br>' + '、'.join(not_started) + '</p>')
+            resume_html = self._resume_preview_html()
+            if resume_html:
+                lines.append(resume_html)
             if isinstance(result, ResultView):
                 names = result.locked_files or (result.record,)
             else:
@@ -871,8 +902,12 @@ class Overview(QTextEdit):
                         continue
                     lines.append(f'<p><a href="{PENDING_LINK}#{escape(record.file_name)}">'
                                  f'{escape(record.short_reason)}</a><br><small>影响：{escape(record.scope)}</small></p>')
-            if (any(row.value == 'uncertain' for row in result.items)
-                    or pending_count(self.pending_journal) != 0):
+            has_pending = (any(row.value == 'uncertain' for row in result.items)
+                           or pending_count(self.pending_journal) != 0)
+            advice_html = self._footprint_advice_html(result, pending=blocked or has_pending)
+            if advice_html:
+                lines.append(advice_html)
+            if has_pending:
                 lines.append('<hr>' + self._pending_entry())
             self.setHtml(''.join(lines))
             return
@@ -898,4 +933,7 @@ class Overview(QTextEdit):
         if result.source == '地产专查':
             footer = '左右两栏用 / 分隔，? 表示缺少读数。已领取仅表示画面核验通过。'
         lines.append('</table><small>' + footer + '</small>')
+        advice_html = self._footprint_advice_html(result, pending=pending_count(self.pending_journal) != 0)
+        if advice_html:
+            lines.append(advice_html)
         self.setHtml(''.join(lines))
