@@ -193,7 +193,7 @@ class CombatTests(RunCase):
                     self.raised = error
                     raise
         self.raised = None
-        with patch.object(combat, 'run_combat', run):
+        with patch.object(combat, 'run_combat', autospec=True, side_effect=run):
             sim, result, _ = fights.play('独立战斗', fights.frames(sequence), config=task.config, **options)
         if not options.get('fail_release'):
             self.assertEqual(sim.down, set(), '停止后仍有键按住')
@@ -262,12 +262,18 @@ class CombatTests(RunCase):
                         self.assertIs(self.error, value)
                 self.assertIn(f'｜{kind}：', line)
 
-    def signal(self):
+    def test_held_key_signal_keeps_the_key_and_advice(self):
+        line = self.signal('检测到按键或鼠标持续按下（Shift），停止输入。')
+        self.assertIn('手动接管：检测到按键或鼠标持续按下（Shift）', line)
+        self.assertIn('按一下再松开', line)
+        self.assertIn('Shift', self.shown[0].detail)
+
+    def signal(self, message='没有登记过的接管说明'):
         task = self.make('CombatTask')
         self.bind(task, NS(hwnd_window=self.window), NS())
 
         def run(*args):
-            raise hard_stop('没有登记过的接管说明')  # 只能从信号认出
+            raise hard_stop(message)
         task.run_flow = run
         return self.finish(task, RuntimeError)
 
@@ -871,7 +877,7 @@ class TrainingSingleTests(Training):
                     self.native.click_client, self.native.activity_keys = self.game.click, self.game.keys
                     self.native.send_reward_esc, self.native.send_reward_point = self.game.esc, self.game.point
                     with patch.object(tr, 'monotonic', self.game.clock), patch.object(training_nav, 'monotonic', self.game.clock), \
-                            patch.object(tr.combat, 'run_combat', self.game.combat):
+                            patch.object(tr.combat, 'run_combat', autospec=True, side_effect=self.game.combat):
                         task.sleep = self.game.sleep
                         task.run()
         self.assertEqual(task.info[tr.STOP], '未确认历练下一步，停止操作')
@@ -1300,6 +1306,11 @@ class VineTests(RunCase):
 
 
 class KnownTextTests(unittest.TestCase):
+    def test_locked_todo_is_not_a_failure(self):
+        from src.daily_flow.failure import Kind, known_cause
+        from src.daily_flow.menu import TODO_LOCKED
+        self.assertEqual(known_cause(TODO_LOCKED).kind, Kind.NOT_RUN)
+
     def test_every_known_message_still_exists_in_the_source(self):
         """原文改了就在这里失败，而不是悄悄变成「原因未确定」。"""
         import re
@@ -1316,7 +1327,8 @@ class KnownTextTests(unittest.TestCase):
             '游戏未绑定', '未找到白银之城', '检测到多个游戏窗口', '游戏安装路径已改变', '不支持的',
             '连续多次尝试归位光标', '鼠标所在位置被其他窗口遮挡', '游戏画面中央被遮挡',
             '未继续调整视角', '子会话', '鼠标不在游戏客户区', '窗口、进程或客户区发生变化',
-            '客户区', '校验期间鼠标', '转向落点', '所选窗口不在前台',
+            '客户区', '校验期间鼠标', '转向落点', '所选窗口不在前台', '检测到按键或鼠标',
+            '周本平滑转向', '周本连续扫描', '周本抬头',
         )
         for pattern, *_ in failure.KNOWN:
             if any(token in pattern.pattern for token in win_removed):
@@ -1356,6 +1368,8 @@ class KnownTextTests(unittest.TestCase):
     # 已逐条看过、不归类的文字。值为样例时表示原文由变量拼成，样例必须能归类；值为说明时按「原因未确定：原句」显示。
     GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '八个手动任务走不到', '由类型或记录判断', '由历练回执判断'
     REVIEWED = {
+        '检测到按键或鼠标按下（…），停止输入。': ['检测到按键或鼠标按下（鼠标右键），停止输入。'],
+        '检测到按键或鼠标持续按下（…），停止输入。': ['检测到按键或鼠标持续按下（Shift、Ctrl），停止输入。'],
         # 共享额度或预留用完（#374），原因由 ResourceBudget 拼成。
         '…，没有开始': ['共享额度剩余 0，不足 20，没有开始'],
         '已核验领取 …/…，消耗 … 点空闲行程；…剩余 …/300，…': [
@@ -1481,7 +1495,7 @@ class KnownTextTests(unittest.TestCase):
             '日常目标超出允许区域', '不支持的日常输入', '目标超出客户区', '目标超出实际客户区',
             '历练视角方向、步长或尺寸不明', '旅馆视角步长或尺寸不明', '旅馆行进微调步长或尺寸不明',
             '历练滚动位置超出已确认区域', '旅馆滚动范围或目录复核无效', '培养目标滚动范围或列表复核无效',
-            '不支持的操作',
+            '不支持的操作', '检测到按键或鼠标按下（…），停止输入。', '检测到按键或鼠标持续按下（…），停止输入。',
         )
         self.assertEqual([said for said in self.REVIEWED if said not in found and said not in removed_reviewed],
                          [], 'REVIEWED 里已不存在的文字')

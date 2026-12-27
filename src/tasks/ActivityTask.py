@@ -18,10 +18,12 @@ NEXT = '通关后进入下一关'
 LAST = '当前关为末关'
 EXTRA = '末关额外次数'
 OLD_VINE_TIMEOUT = 900  # v0.0.34 及以前红藤新配置的默认值
+VINE_MIGRATED = '_红藤出牌和商店已检查'
 
 
 class _ActivityTask(stop_outcome.StopReport, BaseSPTask):
     show_disabled = True
+    migrate_config = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -35,7 +37,7 @@ class _ActivityTask(stop_outcome.StopReport, BaseSPTask):
         self.config_type[TIMEOUT] = {'min': 30, 'max': 7200}
 
     def load_config(self):
-        task_settings.load(self, super().load_config)
+        task_settings.load(self, super().load_config, self.migrate_config)
 
     @stop_outcome.reported
     def run(self):
@@ -147,18 +149,21 @@ class VineTask(_ActivityTask):
         from src.daily_flow.modules.vine_sale import SALE_OPTION
         from src.daily_flow.modules.vine_roles import AUTO_ROLE_OPTION
         from src.daily_flow.modules.vine_shop import OPTION as SHOP_OPTION, REFRESH_OPTION
+        from src.daily_flow.modules.vine_speed import OPTION as SPEED_OPTION
+        self.default_config[SPEED_OPTION] = True
         self.default_config.update({POLICY_OPTION: ES_POLICY, SHOP_OPTION: True, REFRESH_OPTION: True, SALE_OPTION: True,
                                     AUTO_ROLE_OPTION: True, vine.PAID_ADVANCE_OPTION: True, vine.RETRY_OPTION: 3,
-                                    TIMEOUT: 7200})
+                                    TIMEOUT: 7200, VINE_MIGRATED: True})
         self.config_type[POLICY_OPTION] = {'options': list(POLICIES)}
         self.config_type[vine.RETRY_OPTION] = {'min': 0, 'max': 4}
         task_settings.arrange(
-            self, [CLAIMS, CLAIM_ALL],
+            self, [CLAIMS, CLAIM_ALL, SPEED_OPTION],
             [POLICY_OPTION, SHOP_OPTION, REFRESH_OPTION, SALE_OPTION, AUTO_ROLE_OPTION, vine.PAID_ADVANCE_OPTION,
              vine.RETRY_OPTION, NEXT, LAST, TIMEOUT],
             descriptions={
                 CLAIMS: '按份数计，0 不领奖，每份消耗 5 点行程。',
                 CLAIM_ALL: '默认关。开启后忽略领取次数，一直领奖重开直到空闲行程不足 5 点。',
+                SPEED_OPTION: '使用游戏自带的倍速按钮，下一局也会保留。',
                 POLICY_OPTION: '默认 E_s。',
                 SHOP_OPTION: '只用本局线索，不消耗行程。关闭后不买、不卖、不更换。',
                 REFRESH_OPTION: '只花本局的秘密线索，每家店最多换两次。',
@@ -180,6 +185,18 @@ class VineTask(_ActivityTask):
                          '牌局长时间没有新进展会另行停止，与此项无关。',
             })
 
+    def migrate_config(self, raw, config):
+        from src.daily_flow.modules.vine_plan import CLASSIC_POLICY, POLICY_OPTION
+        from src.daily_flow.modules.vine_sale import SALE_OPTION
+        from src.daily_flow.modules.vine_shop import OPTION as SHOP_OPTION
+        # 新配置和已有自选项的配置由 OK 补上标记，以后改回旧值也不再迁移。
+        if (VINE_MIGRATED in raw or raw.get(POLICY_OPTION, CLASSIC_POLICY) != CLASSIC_POLICY
+                or raw.get(SHOP_OPTION, False) is not False or raw.get(SALE_OPTION, False) is not False):
+            return
+        for key in (POLICY_OPTION, SHOP_OPTION, SALE_OPTION):
+            config[key] = self.default_config[key]
+        return '红藤秘弈换成了新默认：E_s 出牌、用本局线索升级、自动换卡。可在设置里改回'
+
     def describe(self, outcome, info, run):
         return stop_outcome.with_shared_end(stop_outcome.vine_result(self.title, outcome, info, run),
                                             getattr(self, 'vine_free', ''), getattr(self, 'vine_claimed', ''))
@@ -188,6 +205,8 @@ class VineTask(_ActivityTask):
         from ok import og
         from src.daily_flow.modules import vine_reward, vine_shop
         self.vine_retry = og.global_config.get_config('高级')
+        if self.config.get(vine_shop.OPTION) is False:
+            self.log_info('没开用线索升级牌型，后面的关容易打不过')
         if self.config.get(TIMEOUT) == OLD_VINE_TIMEOUT:
             # 分不清是旧默认还是手动设置：只提示，不改。
             self.info_set('总超时提示', f'当前 {OLD_VINE_TIMEOUT} 秒，与旧版默认相同，连续挑战可能中途到时。'

@@ -1,8 +1,9 @@
 """#374 用历练模拟画面、真实待核记录验证共享精力预算，不发送游戏输入。"""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.daily_flow import reward_budget
+from src.daily_flow.contracts import ActionPlan
 from tests import test_training_run as simulation
 
 tr = simulation.tr
@@ -81,6 +82,28 @@ class SharedTrainingTests(unittest.TestCase):
         self.assertEqual(shared.spent, 30)
         self.assertEqual(self.moves.count('training_enter'), 1)
 
+    def test_count_plan_stops_at_shared_limit_for_both_rates(self):
+        from src.daily_flow import consumption_plan as cp
+
+        for rate, fee in ((tr.SINGLE, 30), (tr.DOUBLE, 60)):
+            with self.subTest(rate=rate):
+                self.moves.clear()
+                self.task.config.update({
+                    tr.training_options.AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_COUNT, cp.RATE_KEY: rate,
+                    cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(((tr.EXERCISE, 2*fee),)),
+                    reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: fee,
+                })
+                shared = self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+                receipt = tr.TrainingReceipt()
+                self.play(tr.Scene('list', (872, 458), 240), 'retry', receipt=receipt,
+                          policy=tr.RunPolicy(fee, 2, 2*fee, 0, True), charge_limits=(fee, fee))
+                self.assertEqual((shared.energy_used, shared.energy_remaining), (fee, 0))
+                self.assertEqual((receipt.charged, receipt.verified, receipt.limit_reached), (fee, True, True))
+                self.assertEqual(self.moves.count('training_enter'), 1)
+                self.assertEqual(self.moves.count('training_confirm'), 1)
+                self.assertNotIn('training_retry', self.moves)
+                self.assertFalse(self.journal.has_pending())
+
     def test_rejected_binding_keeps_journal_without_click(self):
         shared = reward_budget.ResourceBudget(180, 0)
         with patch.object(shared, 'begin', return_value=False), self.assertRaises(RuntimeError):
@@ -106,6 +129,56 @@ class SharedTrainingTests(unittest.TestCase):
         self.assertFalse(self.receipt.verified)
         self.assertEqual(self.moves.count('training_enter'), 1)
 
+    def test_the_budget_is_charged_only_after_the_receipt(self):
+        shared = reward_budget.ResourceBudget(60, 0)
+        steps, real = [], shared.confirm_charge
+
+        def submit():
+            steps.append(('press', shared.spent, bool(shared.pending)))
+
+        def wait(*_):
+            steps.append(('receipt', shared.spent, bool(shared.pending)))
+            return 'result'
+
+        def confirm(token):
+            return tr._confirm_reward(self.journal, self.receipt, ActionPlan(
+                'training', 'training_reward', '单倍', 'training_confirm', '测试', mutating=True), '单倍',
+                check_budget=lambda: None, submit=submit, wait=wait, charge=token,
+                hold=lambda token: shared.begin(token, 60, balance=240, authorized=60))
+        self.receipt = tr.TrainingReceipt()
+        self.assertEqual(confirm(lambda token: real(token, 60, verified=True)), 'result')
+        self.assertEqual(steps, [('press', 0, True), ('receipt', 0, True)])
+        self.assertEqual((shared.spent, shared.pending), (60, None))
+
+    def test_no_receipt_charges_nothing_and_keeps_the_claim(self):
+        shared = reward_budget.ResourceBudget(180, 0)
+        with patch.object(shared, 'confirm_charge', wraps=shared.confirm_charge) as charge, self.assertRaises(RuntimeError):
+            self.daily(shared, 'interrupt')
+        charge.assert_not_called()
+        self.assertEqual((shared.spent, bool(shared.pending)), (0, True))
+
+    def test_the_same_budget_and_claim_are_checked_just_before_the_press(self):
+        for change in ('claim', 'budget'):
+            with self.subTest(change):
+                self.setUp()
+                shared, other = reward_budget.ResourceBudget(180, 0), reward_budget.ResourceBudget(180, 0)
+                current, real = [shared], shared.begin
+
+                def begin(*args, **kwargs):
+                    done = real(*args, **kwargs)
+                    if change == 'claim':
+                        shared._pending = 'someone else'
+                    else:
+                        current[0] = other
+                    return done
+                shared.begin, self.receipt = begin, tr.TrainingReceipt()
+                with patch.object(reward_budget, 'shared_resource', lambda *_: current[0]), \
+                        self.assertRaisesRegex(RuntimeError, '共享精力预算已变化'):
+                    self.play(tr.Scene('list', (872, 458), 240), None, receipt=self.receipt,
+                              policy=tr.RunPolicy.read(self.task, daily=True))
+                self.assertNotIn('training_confirm', self.moves)
+                self.assertTrue(self.journal.has_pending())
+
     def test_revoked_after_binding_never_presses_reward(self):
         self.task.config.update({reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 60})
         shared = self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
@@ -120,6 +193,43 @@ class SharedTrainingTests(unittest.TestCase):
         self.assertNotIn('training_confirm', self.moves)
         self.assertTrue(self.journal.has_pending())
         self.assertTrue(shared.locked)
+
+    def test_weekly_pending_locks_energy_and_caps_training_refills(self):
+        """周本领奖待核让下一轮历练把补药场数收为 0；待核清算后才按共享额度补药。"""
+        from src.daily_flow.journal import ActionPlan
+        self.task.config.update({reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 180,
+                                 reward_budget.ENERGY_RESERVE: 0})
+        self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+        shared = self.task.shared_budget.energy
+        token = self.journal.begin(ActionPlan('weekly_review', 'weekly_reward', '永恒与瞬息',
+                                              'weekly_claim_confirm', '待核验测试', mutating=True))
+        self.assertTrue(self.journal.has_pending())
+        self.task.shared_budget.check_records(self.journal)
+        self.assertTrue(shared.journal_locked)
+        self.assertEqual(shared.available(balance=240, authorized=60), 0)
+        self.assertIn('上笔消费待核验', shared.blocked(60, balance=240, authorized=60))
+
+        from types import SimpleNamespace
+        session = SimpleNamespace(sample=lambda: tr.Scene('list', (872, 458), 240),
+                                  guard=lambda: None, turn_probe=None, measure_turn=None)
+        with patch.object(tr, 'open_session', return_value=session), \
+                patch.object(tr.training_options, 'selected', return_value=tr.EXERCISE), \
+                patch.object(tr.RunPolicy, 'read', return_value=tr.RunPolicy(60, 1, 60)), \
+                patch.object(tr, 'run_rounds', return_value='ok'), \
+                patch.object(tr.energy_refill, 'before_training') as before:
+            self.assertEqual(tr.run_training(self.task, Mock(), Mock(), self.journal,
+                                              target=tr.EXERCISE, direct_only=True, potions=object()), 'ok')
+            before.assert_not_called()
+
+            # 待核确认清除后再检查账本：锁解除，可恢复按额度补药。
+            self.journal.for_module('weekly_review').confirm(token, '人工核对完成')
+            self.task.shared_budget.check_records(self.journal)
+            self.assertFalse(shared.journal_locked)
+            self.assertEqual(tr.run_training(self.task, Mock(), Mock(), self.journal,
+                                              target=tr.EXERCISE, direct_only=True, potions=object()), 'ok')
+            before.assert_called_once()
+            self.assertEqual(before.call_args.args[5].runs, 1)
+
 
     def test_reserve_must_not_waste_or_increase_refills(self):
         from unittest.mock import Mock

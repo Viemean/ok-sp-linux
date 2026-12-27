@@ -19,6 +19,16 @@ def f10_down():
     return False
 
 
+def remember_f10(task, started):
+    """Linux 分支不轮询 Windows 全局 F10，保持空操作以兼容上游调用签名。"""
+    return None
+
+
+def take_f10(task):
+    """Linux 分支不轮询 Windows 全局 F10，始终返回 False。"""
+    return False
+
+
 def last_input_tick():
     """最后一次物理输入的时间戳（毫秒）；游戏不在前台时返回 0。"""
     if not linux_overlay_host.is_game_foreground():
@@ -46,6 +56,7 @@ class PlayerInput:
 
     def __init__(self):
         self._touched = False
+        self.any_input = False  # 设置页连一次轻触也要让开，战斗仍按持续操作判断
         self.clicked = False
         self.held = {}
         self.taps = deque(maxlen=self.TAPS)
@@ -57,6 +68,7 @@ class PlayerInput:
             return
         if not linux_overlay_host.is_game_foreground():
             return
+        self.any_input = True
         if name in _MOUSE_BUTTONS:
             btn = _MOUSE_BUTTONS[name]
             self._press(('mouse', btn), down, now)

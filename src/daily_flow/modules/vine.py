@@ -13,11 +13,12 @@ from src.daily_flow.vine_engine.target_guard import confirmed_target
 from src.daily_flow.modules.vine_recog import (
     card_center_x, discard_confirmed, discard_count, read_hand, selection_matches, unread_reason,
 )
-from src.daily_flow.modules.vine_prompt import BLANK, CLUE, PROMPT_POINT, START, lettering_confirmed
+from src.daily_flow.modules.vine_prompt import BLANK, CLUE, GOAL, PROMPT_POINT, START, lettering_confirmed
 from src.daily_flow.modules.vine_roles import (
     ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, role_from_rules,
 )
 from src.daily_flow.modules.vine_shop_goods import shop_page
+from src.daily_flow.modules.vine_speed import TableSpeed
 
 KEYS = ('title', 'rose', 'challenge', 'start', 'goal', 'blank', 'shop', 'next',
         'refresh', 'failed', 'items', 'again', 'again2', 'exit', 'exit_free', 'cost',
@@ -39,6 +40,9 @@ WIN_CLUE = ('win_clue', (1233, 397, 1540, 502), .70)
 WIN_PROMPT = ('blank', (800, 911, 1143, 1012), .76)
 ROUND_GOAL = ('goal', (1190, 467, 1460, 605), .80)       # 回合开始页的对手得分栏
 ROUND_BOX = (1627, 63, 1741, 107)
+CAROUSEL_RULE_BOX = (240, 427, 611, 514)
+# 边沁的第三行到 y=990，按行距再留一行，避开底部延迟显示。
+STAGE_RULE_BOX = (455, 900, 817, 1024)
 NEEDS = tuple('vine_' + k for k in (
     *KEYS, *(p+r for p in 'rs' for r in RANKS),
     *('d'+str(i) for i in range(5)), *(p+str(i) for p in 'pa' for i in range(1, 5))))
@@ -130,15 +134,9 @@ def tutorial_title(frame, task):
     return ''
 
 
-def claims(task):
-    """本轮按几次领取处理。共享额度或预留用完后按 0：跳过领奖，照免费的规则继续打（#374）。"""
-    spent = getattr(task, 'vine_free', '')
-    return 0 if isinstance(spent, str) and spent else getattr(task, 'config', {}).get('领取次数')
-
-
 def skip_to_next(task):
     config = getattr(task, 'config', {})
-    count = claims(task)
+    count = config.get('领取次数')
     return (type(count) is int and count == 0 and config.get('刷到空闲行程用完') is not True
             and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
 
@@ -148,7 +146,7 @@ PAID_ADVANCE_OPTION = '胜利领奖后继续下一关'
 
 def continue_paid(task):
     config = getattr(task, 'config', {})
-    count = claims(task)
+    count = config.get('领取次数')
     paid = config.get('刷到空闲行程用完') is True or (type(count) is int and count > 0)
     return (paid and config.get(PAID_ADVANCE_OPTION) is True
             and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
@@ -211,12 +209,12 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
             return {'page':'transition', 'exit_block':why[0]} if why else {'page':'transition'}
         # 「选中/总数」的第一个数是当前选中份数，游戏可能预先选满（15/15）。领取次数大于 0 时由
         # vine_reward.claim_once 按剩余授权核对份数和费用；这里只处理不领奖又不跳过的情况。
-        amount = not claims(task) and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
+        amount = not getattr(task, 'config', {}).get('领取次数') and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
         if (amount and int(amount[1]) > 1
                 and _text(frame, task, (1155, 962, 1286, 1017)) == '领取奖励'):
             from src.daily_flow.modules.vine_skip import FEE, parse_preview
             preview = parse_preview(amount[0], _text(frame, task, FEE))
-            return {'page': 'stuck', 'unpaid': True, 'label': f'竞秘成功，奖励预览{preview}。{_multi_reason(task)}，请手动选择领取或跳过'}
+            return {'page': 'stuck', 'label': f'竞秘成功，奖励预览{preview}。{_multi_reason(task)}，请手动选择领取或跳过'}
     again = None
     cost = hit('cost', 1200, 891, 1410, 967)
     exit_button = hit('exit', 536, 946, 714, 1031)
@@ -305,6 +303,7 @@ class Player:
         self.record = record
         self._shop_seen = False
         self.strategy = Strategy()
+        self.before_card = TableSpeed()
         self._submitted = self._receipt = self._selecting = self._confirmed = None
         self._numbers = {}
         self._target_probe = None
@@ -490,6 +489,8 @@ class Player:
     def after_click(self, state):
         """只登记输入意图。新牌和次数变化、回合胜利才能确认出牌。"""
         page = state['page']
+        if page == 'stage' and state.get('label') == '开始竞秘':
+            self.before_card = TableSpeed()
         if self.record and (page == 'result' or page == 'stage' and state.get('label') == '开始竞秘'):
             self.record.clear()
         self._selecting = self._confirmed = None
@@ -663,7 +664,7 @@ class Player:
                     return unknown
                 return state
 
-            stage_rules = _text(frame, task, (455, 900, 817, 978))
+            stage_rules = _text(frame, task, STAGE_RULE_BOX)
             seen = role_from_rules(stage_rules)
             if seen is not None and self.chapter is not None and seen != self.chapter[0]:
                 # 规则明确是其他角色：先报冲突，不再凭红蔷薇立绘兜底点击。
@@ -727,7 +728,7 @@ class Player:
             self._challenge_seen = point if near else None
             top = point[1] - 24 if btn_ok and not strict else 916
             bright = (frame[top:top+49, 1521:1828, :3].min(axis=2) > 167).sum() >= 11000
-            rules_text = _text(frame, task, (240, 427, 611, 514))
+            rules_text = _text(frame, task, CAROUSEL_RULE_BOX)
             rose_hit = match('rose', 211, 312, 517, 470)
             role = role_from_rules(rules_text)
             if role is not None and role != 1 and rose_hit:
@@ -770,9 +771,10 @@ class Player:
                             'chapter_progress': None, 'role_unlocked': info['unlocked'],
                             'ongoing_run': info['ongoing_run'], 'label': info['reason']}
                 return entry_gap('challenge', '进度', info['reason'], chapter=info['chapter'])
-        # 对手得分栏是回合开始页的专属标志，始终按原门槛；标题和继续提示可由第二份证据补足。
+        # 对手得分栏是回合开始页的专属标志。三处都按原门槛，差一点时要逐字认出这一行，或整句文字相符。
         titled = match('start', *START.region)
-        goal = match(ROUND_GOAL[0], *ROUND_GOAL[1], threshold=ROUND_GOAL[2])
+        goal = (match(ROUND_GOAL[0], *ROUND_GOAL[1], threshold=ROUND_GOAL[2])
+                or self._reads(frame, task, match, ROUND_GOAL[0], GOAL))
         if goal and not titled:
             titled = self._reads(frame, task, match, 'start', START)
         if titled or goal:

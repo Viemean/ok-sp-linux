@@ -39,7 +39,8 @@ class HotelFlowTests(unittest.TestCase):
 
     def simulate(self, scenes, *, count=5, lose_on_move=False, config=None, battle_result="返回观察", courtesy_slot=2, screenshot=None,
                  evidence=lambda f, *a: f[1:], on_battle=lambda *a, **kw: None, on_check=lambda now: None,
-                 receipt=None, prompt_fn=None, simple=True, card_names=None):
+                 receipt=None, prompt_fn=None, simple=True, card_names=None,
+                 journal=None, on_input=lambda target: None):
         """动作里的 'w' 表示走了一趟门。走门和认门都是替身，真的那两份各有自己的测试。"""
         frames = iter(frame for stage in scenes for frame in [stage] * count)
         now = [0]
@@ -71,6 +72,7 @@ class HotelFlowTests(unittest.TestCase):
             guard()
             actions.append(target)
             self.sent_at.append(now[0])
+            on_input(target)
 
         def keys(keys, seconds, check, release_when=None):
             if keys == ('w',):
@@ -144,7 +146,8 @@ class HotelFlowTests(unittest.TestCase):
                                  click_client=lambda label,point,check:record(label,check),
                                  activity_keys=keys, view_turn=lambda units, check: record(('turn', units), check),
                                  run=lambda keys, seconds, check, release_when: record(keys, check))
-        journal = SimpleNamespace(assert_clear=lambda: None)
+        if journal is None:
+            journal = SimpleNamespace(assert_clear=lambda: None)
         lease = SimpleNamespace(assert_valid=lambda: None)
         entries = {'home':('打开主菜单','esc'), 'menu':('打开待办事项',(559,481)),
                    'todo_tab':('切换希尔伯特旅馆页签',(952,239)),
@@ -197,7 +200,7 @@ class HotelFlowTests(unittest.TestCase):
                          {'souvenir':('选择纪念品',(516,580)), 'souvenir_ok':('确认纪念品',(1638,989))}.get(f[0])),
             patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda f,*a:
                          {'page':'combat' if f[0]=='battle' else 'unknown'})),
-            patch.object(hotel.combat, 'run_combat', battle),
+            patch.object(hotel.combat, 'run_combat', autospec=True, side_effect=battle),
             patch.object(hotel.fight_icon, 'visible', side_effect=lambda f: f[0] == 'soon'),
         ]
         for item in patches:
