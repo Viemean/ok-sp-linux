@@ -1,4 +1,4 @@
-# silverpalace-auto/advise.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244
+# silverpalace-auto/advise.py @ b796ac5d2939687ca2ad99cadac0b47c6dcb4973，低位 A 移植自 7cd3ef67f7c02a5281394c2884bd3b68eac5b937
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """Hand scoring in knower slot order. No persistent state."""
 from itertools import combinations
@@ -72,8 +72,7 @@ def evaluate(cards, st, joy=(), discards=4):
                 elif effect=='上流阶层' and face:blue+=30
                 elif effect=='加冕' and c[0] in 'KQ':red*=2
                 elif effect in suit_bonus and suit_bonus[effect]==c[1]:red+=3
-    un_used=len(cards)-len(used)
-    total_levels=9+sum((st['levels'][h][0]-BASE[h][0])//LAGER_STEP[h] for h in st.get('levels',{}) if h in LAGER_STEP)
+    unused=len(cards)-len(used)
     for k in st['knowers']:
         n=k.get('name','')
         if n=='穷途之冠' and discards>=2:red+=15
@@ -81,10 +80,13 @@ def evaluate(cards, st, joy=(), discards=4):
         if n=='储君之冠':blue+=3*len(used);red+=2*len(used)
         if n=='节俭':blue+=25*discards
         if n=='同谋':red+=3*len(names)
-        if n=='公信之冠':red+=2*total_levels
+        if n=='公信之冠':
+            total_levels=9+sum((v[0]-BASE[h][0])//LAGER_STEP[h] for h,v in st['levels'].items()
+                               if h in LAGER_STEP and isinstance(v,(list,tuple)) and v)
+            red+=2*total_levels
         # 孤行之冠与稳定结构均为当次先成长再计分，累计增量记录在 k['red'] 中
-        if n=='孤行之冠':red+=5+4*un_used
-        if n=='稳定结构' and un_used==2:red+=10
+        if n=='孤行之冠':red+=5+4*unused
+        if n=='稳定结构' and unused==2:red+=10
         if n=='双子之冠' and pair:red+=8
         if n=='双射之冠' and pair:red+=8
         # 同盟同族也可能含对子，孪生之冠只加一次。
@@ -101,7 +103,7 @@ def evaluate(cards, st, joy=(), discards=4):
         if n=='承继之冠' and straight:blue+=60
         if n=='最后一战' and st.get('last_play'):red*=3
         if n=='饱和集' and len(used)==5:red+=4
-        if n=='弃子之冠':blue+=20*un_used
+        if n=='弃子之冠':blue+=20*unused
         if n=='互斥集' and len(used)>=2 and len(cnt)==len(cards):blue+=60
         # 单个知情者先结算自身乘算，再结算自身额外效果（恐惧/狡猾/愉悦）
         red*=k.get('mult',1)
