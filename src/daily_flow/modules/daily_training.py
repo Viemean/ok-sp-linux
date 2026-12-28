@@ -4,26 +4,33 @@ from src.daily_flow.menu import TODO_LOCKED
 from src.daily_flow import battle_mode, consumption_plan as consumption, reward_budget
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
-from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.frame_gate import FrameGate, read_frame
+from src.daily_flow.loading import Loading, loading_percent
 from src.daily_flow.modules import training_goal, training_nav, training_return, training_run
+from src.daily_flow.window_retry import INTERRUPTIONS
 from src.resolution import supported_size
 
 
 def _back_in_world(task, native, lease, gateway):
     # 退出历练后可能留在沙漏旁。只读新帧，绝不补按 Esc 或 F。
     gate = FrameGate()
+    loader, seen = Loading(task), 0
     stable = 0
-    for _ in range(12):
+    while seen < 12:
         lease.assert_valid()
         check_task_runtime(task)
         gateway.journal.assert_clear()
         native.check()
-        frame = gate.accept(task.next_frame(), task.executor, client_size=native.size)
+        frame = read_frame(gate, task, native, lease.assert_valid)
         if (gateway.expired() or frame.shape[:2] != (1080, 1920)
                 or not supported_size(native.size)
                 or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
             return False
+        if loader.wait(loading_percent(frame, task)):
+            stable = 0
+            continue
+        seen += 1
         stable = stable+1 if task.in_world(frame) else 0
         if stable >= 2:
             native.check()
@@ -182,6 +189,8 @@ class DailyTraining(_Training):
                 prepare(lease, gateway.journal)
                 simple = getattr(task, '_daily_simple_confirmed', False)
             except RuntimeError as error:
+                if INTERRUPTIONS.hard_stop is not None:
+                    raise
                 preparation_error = str(error)
             finally:
                 task._training_gateway = None

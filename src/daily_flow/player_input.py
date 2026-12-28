@@ -24,9 +24,12 @@ def remember_f10(task, started):
     return None
 
 
-def take_f10(task):
+def stopped_by_f10(task):
     """Linux 分支不轮询 Windows 全局 F10，始终返回 False。"""
     return False
+
+
+take_f10 = stopped_by_f10
 
 
 def last_input_tick():

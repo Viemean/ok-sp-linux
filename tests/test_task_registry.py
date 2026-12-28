@@ -10,7 +10,7 @@ from src import task_registry as registry
 
 # OK 登记顺序，含高级设置里的单场战斗。
 MANUAL = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'CoffeeIdleTask',
-          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask']
+          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GatherTask']
 ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist']
 TOOLS = ['PreviewTask', 'ScreenReadTask', 'DailyReadTask', 'DailyRoundTask',
          'SignInTask', 'MailReadTask', 'TrainingReadTask', 'DailyInspectionTask', 'EstateTask']

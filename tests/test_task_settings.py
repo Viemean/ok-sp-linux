@@ -52,16 +52,17 @@ def make(name):
     from src.tasks.CombatTask import CombatTask
     from src.tasks.DailyUnifiedTask import DailyUnifiedTask
     from src.tasks.HotelTask import HotelTask
+    from src.tasks.GatherTask import GatherTask
     from src.tasks.StreetHuntTask import StreetHuntTask
     from src.tasks.TrainingTask import TrainingTask
     cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
            'CoffeeTask': CoffeeTask, 'VineTask': VineTask, 'HotelTask': HotelTask, 'BountyTask': BountyTask,
-           'StreetHuntTask': StreetHuntTask}[name]
+           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
 ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask',
-         'StreetHuntTask')
+         'StreetHuntTask', 'GatherTask')
 
 
 def first_screen():
@@ -73,7 +74,8 @@ def first_screen():
         'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '刷到空闲行程用完', '通关后进入下一关'],
         'VineTask': ['领取次数', '刷到空闲行程用完', '两倍速出牌'],
-        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '旅馆选牌策略'],
+        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
+        'GatherTask': ['起点巡逻点', '录一条新路线', '采集路线', '轮数', MAP_LOCK],
         'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP, MAP_LOCK],
         'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE, MAP_LOCK],
     }
@@ -113,7 +115,7 @@ class LayoutTests(unittest.TestCase):
                          '总超时（秒）'],
             'HotelTask': ['旅馆目标阵容', '旅馆偏好属性', '旅馆流派偏好', '选人后自动登记', '旅馆智能选卡',
                           '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], hotel_fight.DODGE,
-                          combat.HOTEL_ASSIST, '总超时（秒）'],
+                          '大招 Q', '技能 E', '自动放支援技', '支援技顺序', '总超时（秒）'],
         }
         for name, keys in must.items():
             with self.subTest(task=name):
@@ -147,7 +149,7 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
                          ['一键日常', '自动战斗', '自动历练', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆（实验）', '自动悬赏',
-                          '自动刷狼人（实验）'])
+                          '自动刷狼人（实验）', '自动采集（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
@@ -292,6 +294,21 @@ class SavedConfigTests(unittest.TestCase):
         plan = tr.estimate(dict(config, **{AUTO: True}), daily=True)
         return plan.max_runs, plan.max_energy
 
+    def test_hotel_support_defaults_and_saved_choices(self):
+        self.write('HotelTask', {combat.ATTACK: False, hotel_fight.DODGE: False})
+        task = self.load('HotelTask')
+        self.assertEqual(task.config_type['支援技顺序'], {
+            'type': 'drop_down', 'options': ['轮流', '2 号优先', '3 号优先', '4 号优先']})
+        for key in ('大招 Q', '技能 E'):
+            self.assertEqual(task.config_description[key], '默认交给游戏处理。')
+        for key, value in {combat.ATTACK: False, hotel_fight.DODGE: False, '大招 Q': False, '技能 E': False,
+                           '自动放支援技': True, '支援技顺序': '轮流'}.items():
+            self.assertEqual(task.config[key], value)
+        saved = {'大招 Q': True, '技能 E': True, '自动放支援技': False, '支援技顺序': '4 号优先'}
+        self.write('HotelTask', saved)
+        config = self.load('HotelTask').config
+        self.assertEqual({k: config[k] for k in saved}, saved)
+
     def test_daily_goal_defaults_only_fill_missing_settings(self):
         name = 'DailyUnifiedTask'
         saved = {AUTO: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True,
@@ -395,7 +412,7 @@ class SavedConfigTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = self.load(name)
-                if name not in ('StreetHuntTask', 'BountyTask'):
+                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
                     self.assertNotIn(MAP_LOCK, task.default_config)
                     continue
                 self.assertIs(task.config.get(MAP_LOCK), False)
@@ -703,6 +720,19 @@ class OffscreenFormTests(unittest.TestCase):
                 self.assertEqual(self.visible(form), shown)
                 self.assertTrue(row.title_label.text().endswith('▸'))
 
+    def test_hotel_lead_on_first_screen(self):
+        task, form = self.form('HotelTask', {'旅馆自动选人': False})
+        keys = self.visible(form)
+        self.assertEqual(keys[keys.index('旅馆自动选人') + 1], '主 C')
+        self.assertEqual(task.config['主 C'], '跟随队伍')
+        options = ['跟随队伍', '灰姑娘', '侦探', '阿芙', '雷可司', '边沁']
+        self.assertEqual(task.config_type['主 C']['options'], options)
+        combo = form.config_widget_by_key['主 C'].combo_box
+        for i, name in enumerate(options):
+            combo.setCurrentIndex(i)
+            self.assertEqual(task.config['主 C'], name)
+        self.assertEqual(self.form('HotelTask')[0].config['主 C'], '边沁')
+
     def test_hotel_offset_only_for_highest_minus(self):
         task, form = self.form('HotelTask')
         combo = form.config_widget_by_key['旅馆难度'].combo_box
@@ -714,7 +744,7 @@ class OffscreenFormTests(unittest.TestCase):
             self.assertEqual(task.config['旅馆难度'], options[index])
 
     def test_minimap_switch_and_tip_are_visible_before_expanding(self):
-        for name in ('StreetHuntTask', 'BountyTask'):
+        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
             with self.subTest(task=name):
                 task, form = self.form(name)
                 self.assertIn(MAP_LOCK, self.visible(form))
