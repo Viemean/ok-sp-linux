@@ -8,6 +8,8 @@
 from types import SimpleNamespace
 
 from src.daily_flow.reconnect import monotonic
+
+from src.daily_flow.journal import file_for_return
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.key_runtime import check_key_runtime
@@ -33,8 +35,10 @@ class _Changed(RuntimeError):
 class EstateAssistRun:
     """一轮协助。每一步都等到画面确认才走下一步；等不到就抛出，由模块报告停在哪里。"""
 
-    def __init__(self, task, native, lease, gateway):
+    def __init__(self, task, native, lease, gateway, *, keep_page=False, start_page=''):
         self.task, self.native, self.lease, self.gateway = task, native, lease, gateway
+        self.keep_page, self.start_page = keep_page, start_page     # 和城市地产挨着做时，在地产页交接
+        self.stayed = False                         # 做完留在了地产页
         self.gate = FrameGate()
         self.actions = self.verified = 0            # 留了记录的点击；其中看到结果的
         self.part = None                            # 正在做领取还是派遣
@@ -149,7 +153,11 @@ class EstateAssistRun:
         return check
 
     def open_estate(self):
-        """从大世界或主菜单走到地产页。窗口被打断后重来时，可能停在协助的某一页，先退回去。"""
+        """从大世界或主菜单走到地产页。窗口被打断后重来时，可能停在协助的某一页，先退回去。
+
+        上一项说留在了地产页时，先用新画面确认，是就直接开始；不是或认不出就照常走。"""
+        if self.start_page == ESTATE and self.wait(self.at(ESTATE), 5):
+            return
         here = self.wait(self.place, 10, '没有认出大世界或主菜单，没去派协助')
         if here not in (HOME, MENU):
             self.leave()
@@ -160,13 +168,14 @@ class EstateAssistRun:
                           '城中动向里没找到「地产」')
         self.act(lambda still: self.click('estate', estate, still), self.at(CITY), self.at(ESTATE), '没有打开城市地产', seconds=25)
 
-    def leave(self):
-        """一页页退回大世界。认不出现在的画面就不按键。"""
+    def leave(self, *stops):
+        """一页页退回大世界，途中到了 stops 里的页面就停下。返回停在哪一页。认不出现在的画面就不按键。"""
         here = self.wait(self.place, 15, '没有认出现在的画面，没有继续返回')
-        while here != HOME:
+        while here not in (HOME, *stops):
             close = (lambda still: self.click('close', ui.CLOSE, still)) if here == ui.REPORT else self.back
             here = self.act(close, self.at(here),
                             lambda frame: page if (page := self.place(frame)) != here else None, '没有退回大世界')
+        return here
 
     def retreat(self):
         """中途停下后退回大世界，后面的项目才能照常进行。退不回去时返回 False。
@@ -208,16 +217,54 @@ class EstateAssistRun:
             return (len(now) == len(done) and all(ui.same_team(one.faces, other.faces) for one, other in zip(now, done))
                     and ui.again(frame, task))
 
+        started, previous = None, None
+
+        def trace(detail):
+            nonlocal previous
+            if previous != detail and callable(getattr(task, 'log_info', None)):
+                task.log_info(f'一键协助核验 +{monotonic() - started:.1f}秒：{detail}')
+            previous = detail
+
+        def back(frame):
+            page = self.place(frame)
+            if page == ui.OVERVIEW:
+                trace('看到协助总览')
+                return page
+            state = ui.entrance(frame, task) if page == ESTATE else None
+            trace(f'页面 {page or "未认出"}，协助入口 {state or "未读取"}')
+            return ESTATE if state in (ui.FREE, ui.FULL) else None
+
         def counting(frame):
             view = ui.overview(frame, task)
-            return view if view and all(ui.running(view, row) for row in done) else None
+            if not view:
+                trace('未读到总览次数和地产行')
+                return None
+            matched = [ui.running(view, row) for row in done]
+            rows = '、'.join(row.state for row in view.rows)
+            detail = f'总览 {view.count}，逐行 {rows}，报告 {len(done)} 处，奖励和头像均吻合 {sum(matched)} 处'
+            if not all(matched):
+                active = [row for row in view.rows if row.state == ui.RUNNING]
+                for i, (item, ok) in enumerate(zip(done, matched), 1):
+                    if not ok:
+                        reward = any(ui.alike(row.reward, item.reward) for row in active)
+                        detail += f'；报告第{i}处' + ('奖励吻合、头像不符' if reward else '未找到计时且奖励吻合的行')
+            trace(detail)
+            return view if all(matched) else None
 
         def receipt():
-            # 两种落点都核对原报告里的每支队伍；总览满额本身不是回执。
-            back = lambda frame: self.at(ui.OVERVIEW)(frame) or self.settled(frame) and ESTATE
-            if self.wait(back, 15, missing) == ESTATE:
-                self.open_overview()
-            return self.wait(counting, 10, missing)
+            nonlocal started
+            started = monotonic()
+            trace(f'已点「一键协助」，报告 {len(done)} 处')
+            try:
+                if self.wait(back, 15, missing) == ESTATE:
+                    trace('已确认地产页，准备打开总览')
+                    self.open_overview()
+                result = self.wait(counting, 10, missing)
+            except UnstableEvidence:
+                trace(f'未连续核对成功，最后读数：{previous}')
+                raise
+            trace('已连续确认原队伍计时')
+            return result
         view = self.submit('assist_again', ui.REPORT, '原来的人接着去协助', ui.AGAIN, ready, receipt)
         self.claimed += '，原来的人接着去了'
         return view
@@ -310,7 +357,7 @@ class EstateAssistRun:
                 self.dispatch()
             else:
                 self.idle = NO_PLACE
-        self.leave()
+        self.stayed = self.leave(*((ESTATE,) if self.keep_page and not self.left else ())) == ESTATE
 
     def results(self):
         """领取和派遣各自的结果，没走到的为空。"""
@@ -325,12 +372,13 @@ class EstateAssistModule:
     # 总调度按 order 从小到大执行：紧跟在城市地产（10）后面，普通收益的结果由城市地产自己报告。
     module_id, title, config_key, order = 'estate_assist', '地产协助', ENABLED, 11
     evidence_level = EvidenceLevel.PC_TEST
+    shared_page = ESTATE
 
-    def run(self, task, lease, gateway):
+    def run(self, task, lease, gateway, *, keep_page=False, start_page=''):
         lease.assert_valid()
         gateway.journal.assert_clear()
         native = task.executor.interaction.foreground_input()
-        run = EstateAssistRun(task, native, lease, gateway)
+        run = EstateAssistRun(task, native, lease, gateway, keep_page=keep_page, start_page=start_page)
 
         def result(status, home, *why):
             for part, text in run.results().items():
@@ -341,11 +389,15 @@ class EstateAssistModule:
                                 note='；'.join(filter(None, (*why, run.summary()))))
         try:
             run.run()
-            return result(ModuleStatus.PARTIAL if run.left else
-                          ModuleStatus.COMPLETED if run.verified else ModuleStatus.SKIPPED_NO_WORK, True)
+            done = result(ModuleStatus.PARTIAL if run.left else
+                          ModuleStatus.COMPLETED if run.verified else ModuleStatus.SKIPPED_NO_WORK, not run.stayed)
+            done.returned_page = ESTATE if run.stayed else ''
+            return done
         except RuntimeError as error:
             why = str(error).rstrip('。')
             if gateway.journal.has_pending():
+                if file_for_return(gateway, lease):
+                    return result(ModuleStatus.UNCERTAIN, run.retreat(), why)
                 return result(ModuleStatus.UNCERTAIN, False, why, '领取或派遣结果不明，已保留待核验记录')
             failed = result(ModuleStatus.PARTIAL if run.verified else ModuleStatus.FAILED, run.retreat(), why)
             failed.navigation_only = not run.actions and isinstance(error, UnstableEvidence)

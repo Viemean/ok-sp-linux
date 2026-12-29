@@ -112,3 +112,22 @@ def place_overlay(widget, place: tuple[int, int, int, int]) -> None:
         widget.setGeometry(left, top, width, height)
     if not widget.isVisible():
         widget.show()
+
+
+def cursor_client_pos(hwnd: int | None = None, window=None) -> tuple[int, int, int, int] | None:
+    """Return (x, y, width, height) of the cursor inside the visible game client area, or None."""
+    rect = game_window_rect(hwnd, window=window)
+    if rect is None or not is_game_foreground(window):
+        return None
+    gx, gy, w, h = rect
+    if w <= 0 or h <= 0:
+        return None
+    try:
+        from PySide6.QtGui import QCursor
+        pos = QCursor.pos()
+    except Exception:
+        return None
+    x, y = int(pos.x()) - gx, int(pos.y()) - gy
+    if not (0 <= x < w and 0 <= y < h):
+        return None
+    return (x, y, w, h)

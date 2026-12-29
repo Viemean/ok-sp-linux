@@ -55,11 +55,15 @@ def line(axis, index):
     return data.how(step, axis.team, holding=axis.holding(index)) + marks + ('  备注：' + step.note if step.note else '')
 
 
+def empty_section(start):
+    return '没有循环，只打启动' if start else '没有开场动作，直接进入循环'
+
+
 def describe(axis):
     team = '  '.join(f'{i}号 {name}' for i, name in enumerate(axis.team, 1))
     lines = [f'战斗轴「{axis.name}」', f'队伍：{team}']
     for title, steps, start in (('启动（只打一遍）', axis.opening, 0), ('循环', axis.loop, len(axis.opening))):
-        lines += ['', f'{title} · {len(steps)} 步' if steps else '没有开场动作，直接进入循环']
+        lines += ['', f'{title} · {len(steps)} 步' if steps else empty_section(start)]
         lines += [f'{i+1}. {line(axis, start+i)}' for i in range(len(steps))]
     return '\n'.join(lines)
 
@@ -109,15 +113,25 @@ def export(axis):
         raise ValueError('导出的内容和原轴不一致，请检查名称和动作。')
     extended = any(step.counts or step.taps or step.note or step.kind in ('finish', 'ambush', 'hold', 'release')
                    or step.seconds != round(step.seconds, 1) for step in axis.steps)
-    doc = {'kind': KIND, 'schema': EXTENDED if extended else SCHEMA, 'data': payload}
+    doc = {'kind': KIND, 'schema': EXTENDED if extended or not axis.loop else SCHEMA, 'data': payload}
     return json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf8')
 
 
+def locate_many(store, local_ids):
+    """只检查本批安装记录，未关联的本地轴不参与重复判断。"""
+    names = dict.fromkeys(local_ids, '')
+    if names:
+        for name in store.names():
+            local_id = axis_local.identity(store.folder / (name+'.axis'))
+            if local_id in names:
+                if names[local_id]:
+                    raise installed.RecordError('找到多份相同编号的轴，请先在打轴里核对。')
+                names[local_id] = name
+    return names
+
+
 def locate(store, local_id):
-    names = [name for name in store.names() if axis_local.identity(store.folder / (name+'.axis')) == local_id]
-    if len(names) > 1:
-        raise installed.RecordError('找到多份相同编号的轴，请先在打轴里核对。')
-    return names[0] if names else ''
+    return locate_many(store, (local_id,))[local_id]
 
 
 def install(payload, origin, item, store=None):

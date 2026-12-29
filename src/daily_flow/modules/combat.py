@@ -22,7 +22,7 @@ RECAST_AFTER = 3.  # 实时辅助：按过 Q/E 后图标一直亮着，至少隔
 SECOND_LOOK = .25  # 看到中央提示后，隔这么久以内的下一眼只核对提示本身
 HUD_SECONDS = 25  # 外层会复核的战斗：这么久看不到战斗画面，或看得到却出不了招，就交回
 SLOW_FRAMES = 3  # 连续这么多次两帧间隔超过 PROMPT_PAIR 才提示取帧过慢，单次卡顿不提示
-# 这次间隔不超过上次的 1.5 倍才算持续偏慢（平均帧距上下浮动两成，最大恰为 1.2/0.8）；明显更长的是断帧，须重新确认。
+# 取帧间隔在基准的 1.5 倍以内算持续偏慢，明显更长的须重新确认。
 STEADY_RATIO = 1.5
 DONE_MARKS = ('objective_done', 'objective_done_1', 'objective_done_2',
               'objective_done_3', 'objective_done_4', 'objective_done_5')
@@ -53,6 +53,32 @@ def _patch(frame, x, y, r):
     return frame[np.ix_(rows, cols)][:, :, :3].astype(np.float32)
 
 
+def _icon(frame, x, y, r):
+    h, w = frame.shape[:2]
+    if r <= x < w-r and r <= y < h-r:
+        return frame[y-r:y+r+1, x-r:x+r+1, :3].astype(np.float32)
+    return _patch(frame, x, y, r)
+
+
+def _darkest(icon):
+    return np.minimum(np.minimum(icon[:, :, 0], icon[:, :, 1]), icon[:, :, 2])
+
+
+def _ring_bins(a, b):
+    mask = (_FAR >= a) & (_FAR < b)
+    sectors = _SECTOR[mask]
+    return mask, sectors, np.bincount(sectors, minlength=16)
+
+
+_HALO = _ring_bins(43, 50)
+_OUTER = _ring_bins(61, 67)
+
+
+def _ring_mean(image, bins):
+    mask, sectors, counts = bins
+    return np.bincount(sectors, image[mask], minlength=16)/counts
+
+
 def any_ultimate(frame, dx, dy):
     """任何角色的 Q 是否可放：圆盘填满颜色、图案亮白，外面有一整圈比周围更亮的光环。返回 (可放, 确认不可放)。
 
@@ -60,15 +86,11 @@ def any_ultimate(frame, dx, dy):
     实测六个以上角色 529 张：可放时光环比外侧亮 22 以上，不可放最多 7；4K、2K、1K 相同。
     汀思黎的光环颜色很淡，草地上几乎看不出颜色，亮到 22 就不再看颜色。
     库拉蒂的图案线条细，纯白只有 130～210 个点，所以也看比圆盘底色亮 60 以上的点，她有 350 个以上。"""
-    icon = _patch(frame, 1694+dx, 975+dy, 68)
-    high, low = icon.max(2), icon.min(2)
-    color = high-low
-
-    def ring(image, a, b):
-        part = (_FAR >= a) & (_FAR < b)
-        return np.bincount(_SECTOR[part], image[part], 16)/np.bincount(_SECTOR[part], minlength=16)
-    glow = float(np.percentile(ring(high, 43, 50)-ring(high, 61, 67), 20))
-    vivid = float(np.percentile(ring(color, 43, 50), 20))
+    icon = _icon(frame, 1694+dx, 975+dy, 68)
+    high = np.maximum(np.maximum(icon[:, :, 0], icon[:, :, 1]), icon[:, :, 2])
+    low = _darkest(icon)
+    glow = float(np.percentile(_ring_mean(high, _HALO)-_ring_mean(high, _OUTER), 20))
+    vivid = float(np.percentile(_ring_mean(high-low, _HALO), 20))
     disc = low[_FAR < 30]
     drawn = np.count_nonzero(disc > 180) >= 260 or np.count_nonzero(disc > np.median(disc)+60) >= 300
     return bool(drawn and (glow >= 22 or glow >= 15 and vivid >= 40)), glow < 10 and vivid < 60
@@ -85,11 +107,11 @@ def any_skill(frame, dx, dy):
     背景里的一道光也会这么亮，但盖不住整个图标：把圆盘分成八块，取第三暗的一块。亮着时它是键帽字的
     1.29 倍以上、比圆盘边缘亮 58 以上；灰图标最接近的一张是 1.24 倍、亮 38。"""
     import cv2
-    low = _patch(frame, 1805+dx, 882+dy, 40).min(2)
+    low = _darkest(_icon(frame, 1805+dx, 882+dy, 40))
     far, soft = _FAR[28:109, 28:109], cv2.blur(low, (3, 3))
     edge = float(np.percentile(low[(far > 30) & (far < 36)], 75))
     light = float(np.sort(soft[far < 27])[-150:].mean())
-    key = np.sort(_patch(frame, 1768+dx, 898+dy, 8).min(2), axis=None)
+    key = np.sort(_darkest(_icon(frame, 1768+dx, 898+dy, 8)), axis=None)
     letter, cap = float(key[-40:].mean()), float(key[len(key)//2])
     stroke = sorted(float(np.sort(soft[part])[-19:].mean()) for part in _EIGHTHS)[2]
     lit = light >= 180 or letter-cap >= 30 and stroke >= 1.15*letter and stroke-edge >= 50
@@ -1017,6 +1039,8 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
     last_pair = last_seen = last_clock = monotonic()
     stale_frames = capture_gaps = slow_frames = 0
     last_frame, last_spacing = None, 0
+    recent_spacings = ()
+    attacking = False
     next_handoff_check = 0
     entered = False
     queued_layout = None
@@ -1081,7 +1105,8 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
         last_frame = None  # 主动等待不是取帧变慢：恢复后首帧间隔记 0，从头测量
 
     attack_hold = AttackHold()
-    previous_frame = recognition_start = None
+    gate.repeat_error = '重复的画面对象，停止输入'
+    recognition_start = None
 
     def let_go():
         if sender is not None:
@@ -1089,12 +1114,9 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
         attack_hold.stop()
 
     def capture():
-        nonlocal previous_frame, recognition_start
+        nonlocal recognition_start
         raw = task.next_frame()
         recognition_start = monotonic()
-        if raw is not None and raw is previous_frame:
-            raise RuntimeError('重复的画面对象，停止输入')
-        previous_frame = raw
         return raw
 
     last_report = None
@@ -1111,6 +1133,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
             attack_hold.check()
             frame = read_frame(gate, task, native, guard, capture=capture, release=let_go)
             if recovered != recoveries():  # 也包括在 QTE 持键期间等过重连
+                recognition_start = monotonic()
                 if player is not None:
                     player.reset_recognition()
                 decision.interrupt(offline=offline()-lost_before)
@@ -1158,14 +1181,15 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                 slow_shown = True
                 task.info_set('取帧过慢', f'两帧相隔约 {spacing:.2f} 秒，格挡和闪避会偏慢；' + (
                     f'超过 {frame_limit} 秒时{rules.place}不出招' if handoff else '普攻会断续'))
-            if handoff and state['page'] == 'combat' and now - recognition_start > frame_limit:
+            if state['page'] == 'combat' and now - recognition_start > frame_limit:
                 # OCR 冷启动或阻塞期间画面已过期。松键，重新等待相邻新帧。
                 let_go()
                 decision.interrupt()
+                last_frame = None
                 stale_frames += 1
                 if stale_frames == 1:
                     task.info_set(rules.place+'战斗识别耗时', f'{now-recognition_start:.3f} 秒，已松键等待新帧')
-                if now - last_pair > HUD_SECONDS:
+                if handoff and now - last_pair > HUD_SECONDS:
                     return rules.gave_up
                 task.sleep(.02)
                 continue
@@ -1191,6 +1215,12 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
             # 其他入口与上次间隔相近时属于持续偏慢，不是断帧：两帧都是新画面，可以互相确认，否则永远不会普攻。
             gap = spacing > frame_limit
             steady = not handoff and spacing <= last_spacing*STEADY_RATIO
+            # 连续慢帧有时一长一短。只在延续普通左键时参考最近几次间隔，最多按帧时限的 1.5 倍算。
+            if (gap and not steady and not handoff and attacking and slow_frames >= SLOW_FRAMES
+                    and not any(state.get(k) for k in ('parry', 'dodge', 'finish'))
+                    and not any(state.get(k) and options.get(v) for k, v in SkillEvidence.FLAGS.items())):
+                steady = spacing <= min(frame_limit, max(recent_spacings))*STEADY_RATIO
+            recent_spacings = (*recent_spacings, spacing)[-SLOW_FRAMES:] if slow_frames else ()
             last_spacing = spacing
             if entered and gap:
                 if state['page'] == 'combat' and decision.previous is not None:
@@ -1237,6 +1267,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                 if sender is not None:
                     queued_layout = state['layout'], state['timed']
                     action = None
+            attacking = action == 'attack'
             custom = isinstance(action, Attack)
             button = action.key if custom and action.hold else 'left' if action == 'attack' else None
             if not button or button != attack_hold.button:

@@ -29,6 +29,11 @@ def stopped_by_f10(task):
     return False
 
 
+def check_f10(task):
+    """Linux 分支统一复用框架原生启停热键，不轮询 Windows 全局 F10。"""
+    return None
+
+
 take_f10 = stopped_by_f10
 
 

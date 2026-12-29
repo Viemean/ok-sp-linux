@@ -1,11 +1,11 @@
 """统一执行报告。默认不含邮件正文、原始 OCR 或截图。"""
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-import json
 from pathlib import Path
 import re
 import secrets
 
+from src.atomic_io import atomic_write_json
 from src.daily_flow.menu import TODO_LOCKED
 from src.daily import DONE, UNKNOWN, Item, Observation
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
@@ -281,7 +281,8 @@ def module_failure(report: 'DailyReport', module: ModuleResult) -> Failure:
         return made(stop[0], stop[1])
     if cause is not None:
         step = f'{title}（{cause.step}）' if cause.step else title
-        return made(cause.kind, cause.reason, cause.action, step, retries='；'.join(filter(None, (cause.retries, retries))))
+        action = getattr(module, 'child_suggestion', '') or cause.action
+        return made(cause.kind, cause.reason, action, step, retries='；'.join(filter(None, (cause.retries, retries))))
     if not note.strip() or safe_note(note).startswith('运行异常（') or _BARE_ERROR.fullmatch(
             note.split('，')[0].strip()):
         return made(Kind.UNKNOWN, display_reason(module) if note.strip() else '没有给出原因')
@@ -461,6 +462,12 @@ class DailyReport:
     pending_hint: str = ''
     rechecked: bool = False
     waiting_review: bool = False
+    unconfirmed_modules: list[str] = field(default_factory=list, kw_only=True)
+
+    def mark_unconfirmed(self, module_id):
+        """本轮有未确认提交已留档：保留结果，不再补领同一模块。"""
+        if module_id not in self.unconfirmed_modules:
+            self.unconfirmed_modules.append(module_id)
 
     def locked(self, records, continued=False):
         self.pending = True
@@ -485,6 +492,21 @@ class DailyReport:
         self.overall_status = status
         self.finished_at = _now()
         return self
+
+    def reconcile_completion(self) -> bool:
+        """只收紧整轮完成状态：构建期跳过与追加项目可能在编排器汇总之后写入。"""
+        if self.overall_status != 'completed':
+            return False
+        modules = final_modules(self.modules)
+        if not modules:
+            self.finish('no_work')
+        elif self.unconfirmed_modules or any(
+                module.status not in (ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK,
+                                      ModuleStatus.SKIPPED_COOLDOWN) for module in modules):
+            self.finish('partial')
+        else:
+            return False
+        return True
 
     def summary(self) -> str:
         home = ('是' if self.returned_home else '否（停在主菜单）' if self.returned_menu else
@@ -552,11 +574,7 @@ class DailyReport:
 
     def save(self, directory: Path | str | None = None) -> Path:
         folder = Path(directory or 'reports/daily')
-        folder.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r'[^0-9A-Za-z_.-]+', '_', self.run_id) or 'run'
         date = self.started_at[:10]
         target = folder / f'{date}-{safe_id}.json'
-        tmp = target.with_suffix(target.suffix + '.tmp')
-        tmp.write_text(json.dumps(self.saved_dict(), ensure_ascii=False, indent=2), encoding='utf8')
-        tmp.replace(target)
-        return target
+        return atomic_write_json(target, self.saved_dict(), ensure_ascii=False, indent=2)

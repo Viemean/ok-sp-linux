@@ -15,13 +15,14 @@ from unittest.mock import patch
 
 try:
     import numpy as np
-    from src.daily_flow import stop_outcome
+    from src.daily_flow import page_run, stop_outcome
     from src.daily_flow.failure import Kind
     from src.daily_flow.idle_balance import Balance
     from src.daily_flow.journal import ActionJournal
     from src.daily_flow.modules import (bounty, bounty_ui as ui, marker_walk, pc_ui, people, street_aim, street_hunt as hunt,
                                         street_map, street_ui)
     from src.daily_flow import turn_rate
+    from src.daily_flow.camera_turn import check_run
     from src.daily_flow.modules.marker_vision import PATROL
     from src.daily_flow.modules.reward_ui import HOME, MENU
     from src.daily_flow.modules.street_ui import SPOTS
@@ -76,6 +77,12 @@ class ReadingTests(unittest.TestCase):
             for word, expected in (('跳跃', False), ('翻越', True)):
                 self.words = [(word, 1794, 911), ('翻越', 1794, 870)]
                 self.assertEqual(street_ui.can_climb(frame, self.task), expected)
+
+    def test_dismount_prompt_on_ground_and_in_the_air(self):
+        for y, text, expected in ((869, '下马', True), (911, '下马', True), (953, '下马', False),
+                                  (869, '上马', False), (911, '翻越', False)):
+            self.words = [(text, 1800, y)]
+            self.assertEqual(street_ui.mounted(self.frame, self.task), expected)
 
     def test_pages_on_the_way_and_where_to_click(self):
         self.assertIsNone(self.page())
@@ -179,6 +186,7 @@ class Street:
         self.centre = self.panel = None
         self.shift = 0., 0.
         self.held, self.legs = None, False      # 按着什么；按着右键时是不是同时按着 W
+        self.strafe = 0                     # 斜走只改变脚下的方向，镜头不动
         self.raised = self.locked_at = 0.
         self.torn = None                    # 对着人时转开了一大下，什么时候松开他
         self.outed = set()                  # 已经亮出职业的普通人，再对上马上又亮
@@ -265,12 +273,14 @@ class Street:
             if self.page == 'stance' and self.now-self.exposed > 8:
                 self.page = 'world'
             if self.page == 'world':
-                self.go(({'w': SPEED, 's': -SPEED}.get(self.held, 0)+CREEP*(self.legs and not self.locked))*dt)
+                speed = SPEED if self.strafe else {'w': SPEED, 's': -SPEED}.get(self.held, 0)
+                self.go((speed+CREEP*(self.legs and not self.locked))*dt)
                 self.observe()
 
     def go(self, far):
         """往前走一步；碰到墙就贴着墙滑，人也挡路。"""
-        x, y = self.x+sin(radians(self.yaw))*far, self.y-cos(radians(self.yaw))*far
+        angle = radians(self.yaw+self.strafe)
+        x, y = self.x+sin(angle)*far, self.y-cos(angle)*far
         for x, y in ((x, y), (x, self.y), (self.x, y)):
             if (not any(left < x < right and top < y < bottom for left, top, right, bottom in self.walls)
                     and not any(hypot(one.x-x, one.y-y) < min(.7, hypot(one.x-self.x, one.y-self.y)) for one in self.people+self.crowd)):
@@ -452,6 +462,11 @@ class Street:
         self.log.append('esc')
         self.page, self.panel = {'world': 'menu', 'map': 'affairs', 'affairs': 'city', 'city': 'menu'}.get(self.page, 'world'), None
 
+    def run(self, keys, seconds, guard, release_when):
+        check_run(keys, seconds, release_when)
+        assert keys in (('w', 'a'), ('w', 'd'))
+        self.keys(keys, seconds, guard, release_when)
+
     def keys(self, keys, seconds, guard, release_when=None):
         if keys == ('space',):
             assert self.held == 'w' and self.page == 'world' and seconds == .07
@@ -465,12 +480,16 @@ class Street:
             self.log.append('f')
             return self.take()
         self.held, end = keys[0], self.now+seconds
+        if keys[-1] in ('a', 'd'):
+            angle = 45 if self.held == 'w' else 90
+            self.strafe = angle if keys[-1] == 'd' else -angle
         try:
             while self.now < end and not (release_when and release_when()):
                 guard()
                 self.pass_time(.02)
         finally:
             self.held = None
+            self.strafe = 0
         self.go(self.slide if keys == ('w',) else 0)
 
     def near(self, goal):
@@ -619,7 +638,7 @@ class Street:
             (people, dict(find=find, load=lambda: None)),
             (street_aim, dict(moved=moved, clues=lambda frame: frame.clues, cleared=lambda frame: frame.card)),
             (pc_ui, dict(read_pc=lambda frame, *_: NS(page={'world': HOME, 'menu': MENU}.get(frame.page)))),
-            (bounty, dict(monotonic=clock)),
+            (bounty, dict(monotonic=clock)), (page_run, dict(monotonic=clock)),
             (bounty.street_vision, dict(watching=lambda frame: frame.watch)),
             (marker_walk, dict(find_marker=find_marker, Stillness=Stillness)),
             (street_map, dict(read=lambda frame: None)),
@@ -628,7 +647,8 @@ class Street:
                         can_expose=lambda frame: frame.ready, targeted=lambda frame: frame.marked)),
             (hunt.combat, dict(run_combat=self.combat, _controller=lambda native, guard: None)),
             (hunt.fight_icon, dict(visible=lambda frame: frame.page == 'fight')),
-            (street_ui, dict(page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
+            (street_ui, dict(mounted=lambda frame, task: False,
+                             page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
                              ready=lambda frame, task, shown: frame.page == 'map' and self.panel == shown and self.now >= self.hazy,
                              balance=lambda frame, task, area=None: Balance(self.trips, self.cap) if frame.page == ('offer' if area else 'city') else None,
                              spot=lambda frame, task: self.panel if frame.page == 'map' else None,
@@ -674,7 +694,7 @@ def stage(street):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
         street.native = NS(size=SIZE, point=None, click_client=street.click, swipe=street.drag, send_reward_esc=street.esc,
-                           activity_keys=street.keys, hotel_turn_step=street.steer, hotel_steer=street.steer, view_turn=street.turn,
+                           run=street.run, activity_keys=street.keys, hotel_turn_step=street.steer, hotel_steer=street.steer, view_turn=street.turn,
                            _check_binding=lambda: None)
         yield street.native
 
@@ -934,6 +954,58 @@ class FlowTests(Records):
                 self.assertIsNotNone(run.approach(SPOTS[0].reach))
                 self.assertEqual(ready.call_count, walks)
 
+    def test_get_off_before_walking_and_after_a_late_jump(self):
+        street = Street()
+        street.x, street.y = street.tracked.x, street.tracked.y+60
+        riding, events = True, []
+
+        def keys(keys, seconds, guard, release_when=None):
+            nonlocal riding
+            if keys == ('v',):
+                self.assertEqual((street.held, seconds, release_when), (None, .06, None))
+                guard()
+                self.assertTrue(riding)
+                events.append('下马')
+                riding = False
+                return
+            self.assertFalse(riding)
+            if keys == ('space',):
+                self.assertGreater(street.now, 3)
+                events.append('跳')
+                riding = True
+                street.walls.clear()
+            street.keys(keys, seconds, guard, release_when)
+
+        x, y = street.x, street.y       # 四面有墙，只能跳出去
+        street.walls = [(x-6, y-21, x+6, y-20), (x-6, y-20, x-4, y+4), (x+4, y-20, x+6, y+4), (x-6, y+3, x+6, y+4)]
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: riding):
+            native.activity_keys = keys
+            self.assertEqual(self.hunter(street, native).approach(12), 0)
+        self.assertEqual(events, ['下马', '跳', '下马'])
+        self.assertIsNone(street.held)
+
+    def test_get_off_stops_if_both_presses_fail(self):
+        street = Street()
+        pressed = []
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: True):
+            native.activity_keys = lambda keys, seconds, guard: pressed.append((keys, seconds))
+            with self.assertRaisesRegex(RuntimeError, '骑着马下不来，已停下'):
+                self.hunter(street, native).approach(12)
+        self.assertEqual(set(pressed), {(('v',), .06)})
+        self.assertIn(len(pressed), range(5, 10))       # 约十二秒，每一秒半按一次
+
+    def test_get_off_does_not_press_again_on_an_unknown_page(self):
+        street = Street()
+        pressed = []
+        def press(keys, seconds, guard):
+            pressed.append(keys)
+            street.page = 'menu'
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: True):
+            native.activity_keys = press
+            with self.assertRaisesRegex(RuntimeError, '骑着马下不来，已停下'):
+                self.hunter(street, native).approach(12)
+        self.assertEqual(pressed, [('v',)])
+
     def test_a_moved_mouse_is_noticed_and_made_good(self):
         """玩家动过鼠标，下一次转会转过头：看得出真的转了多少，大转补回来；再下一次转之前先让游戏恢复、重新量。"""
         for degrees in (5, -12, 20, 25, 26, -80, 180):
@@ -1163,8 +1235,14 @@ class FlowTests(Records):
                 run.alarmed = lambda frame: street.now > 9
                 run.approach(78)
             self.assertEqual(len(jumps), 2)
-            self.assertLess(jumps[0], 3)
-            self.assertEqual(reads, jumps[:1])
+            self.assertEqual(len(reads), 1)
+            self.assertLess(reads[0], 3)
+            if hint:
+                self.assertEqual(reads, jumps[:1])
+            else:
+                # 没有翻越提示，左右都试过、后退也走不动，才照原来的办法跳。
+                self.assertGreaterEqual(jumps[0]-reads[0], 1.1)
+                self.assertLess(jumps[0]-reads[0], 2)
             self.assertTrue(blocked)
             self.assertIsNone(street.held)
 
@@ -1246,12 +1324,12 @@ class FlowTests(Records):
                 self.assertEqual(street.log.count('space'), count)
                 self.assertIsNone(street.held)
 
-    def test_the_minimap_route_jumps_before_walking_around(self):
+    def test_the_minimap_route_jumps_before_walking_around_with_a_climb_prompt(self):
         spot = SPOTS[0]
         street = Street(tracked=spot)
         street.x, street.y = spot.x, spot.y-90
         street.walls = [(spot.x-6, spot.y-60, spot.x+6, spot.y-50)]
-        with stage(street) as native:
+        with stage(street) as native, patch.object(street_ui, 'can_climb', lambda *_: True):
             run = self.hunter(street, native)
             notes = []
             run.task.log_info = notes.append

@@ -15,7 +15,7 @@ MODULES = FLOW + '.modules'
 SHARED = {'combat', 'fight_icon', 'finisher', 'qte', 'marker_walk', 'marker_vision'}
 CORE = {FLOW + '.' + name for name in (
     'actions', 'contracts', 'frame_gate', 'journal', 'journal_parse', 'ocr', 'template_match',
-    'turn_rate', 'orchestrator',
+    'turn_rate', 'orchestrator', 'page_run',
 )} | {MODULES + '.' + name for name in SHARED}
 PAGES = ('src.look', 'src.preview', 'src.workshop_page', 'src.axis_page', 'src.axis_cells', 'src.axis_share',
          'src.gacha.page', 'src.route_editor_page')
@@ -42,7 +42,8 @@ def under(name, *roots):
 
 # 按职责而非包名分组：record_ui 是识别器，importer 是运行时适配器，不是 Qt 页面。
 PAGES += ('src.overview', 'src.daily_resume_dialog', 'src.daily_preset_dialog',
-          'src.gacha.board', 'src.gacha.paint', 'src.gacha.poster', 'src.log_overlay', 'src.task_settings')
+          'src.gacha.board', 'src.gacha.paint', 'src.gacha.poster', 'src.log_overlay', 'src.task_settings',
+          'src.harvest_overlay', 'src.harvest_map_view')
 DATA += ('src.gacha.names', 'src.gacha.sheets', 'src.gacha.records', 'src.gacha.stats')
 GACHA_READER = 'src.gacha.record_ui'
 GACHA_RUNTIME = 'src.gacha.importer'
@@ -184,6 +185,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertTrue(check_edge('src.workshop_cloud', 'src.workshop_page'))
         self.assertTrue(check_edge('src.task_registry', 'src.tasks.HotelTask'))
         self.assertTrue(check_edge(FLOW + '.actions', 'PySide6.QtWidgets'))
+        self.assertTrue(check_edge(FLOW + '.page_run', MODULES + '.bounty.BountyRun'))
         self.assertIsNone(check_edge(MODULES + '.hotel_fight', MODULES + '.combat.Player'))
         self.assertIsNone(check_edge(MODULES + '.marker_walk', MODULES + '.marker_vision.QUEST'))
         self.assertIsNone(check_edge(MODULES + '.hotel_walk', FLOW + '.turn_rate'))

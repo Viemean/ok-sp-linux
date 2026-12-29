@@ -27,6 +27,8 @@ def _back_in_world(task, native, lease, gateway):
                 or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
             return False
+        if gate.resumed:
+            stable = 0
         if loader.wait(loading_percent(frame, task)):
             stable = 0
             continue
@@ -37,6 +39,16 @@ def _back_in_world(task, native, lease, gateway):
             return True
         task.sleep(.12)
     return False
+
+
+def _first_skip(result, error, page, goal):
+    """退回已确认页面不代表已完成首场。保留精力不足等原有收尾规则。"""
+    if str(error) == TODO_LOCKED or (goal and not goal.target):
+        return result(ModuleStatus.SKIPPED_NO_WORK, str(error), home=page == 'world', menu=page == 'menu')
+    status = ModuleStatus.UNCONFIRMED if error.page_timeout else ModuleStatus.COMPLETED
+    outcome = result(status, f'本次历练未执行：{error}', home=page == 'world', menu=page == 'menu')
+    outcome.navigation_only = error.page_timeout
+    return outcome
 
 
 def _plan_back_guard(task, *, mode, entries=None, targets=None):
@@ -354,11 +366,7 @@ class DailyTrainingAll(_Training):
                     if page not in ('world', 'menu'):
                         return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if group_index == 0:
-                        if str(error) == TODO_LOCKED or (self.goal and not self.goal.target):
-                            return result(ModuleStatus.SKIPPED_NO_WORK, str(error),
-                                          home=page == 'world', menu=page == 'menu')
-                        return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
-                                      home=page == 'world', menu=page == 'menu')
+                        return _first_skip(result, error, page, self.goal)
                     return result(ModuleStatus.PARTIAL,
                                   f'完成前 {group_index} 组后停止：{target}本轮未入场：{error}',
                                   home=page == 'world', menu=page == 'menu')
@@ -479,11 +487,7 @@ class DailyTrainingCount(_Training):
                     if page not in ('world', 'menu'):
                         return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if len(self.receipts) == 1:
-                        if str(error) == TODO_LOCKED or (self.goal and not self.goal.target):
-                            return result(ModuleStatus.SKIPPED_NO_WORK, str(error),
-                                          home=page == 'world', menu=page == 'menu')
-                        return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
-                                      home=page == 'world', menu=page == 'menu')
+                        return _first_skip(result, error, page, self.goal)
                     return result(ModuleStatus.PARTIAL,
                                   f'完成前 {len(self.receipts) - 1} 个副本后停止：{target}未入场：{error}',
                                   home=page == 'world', menu=page == 'menu')

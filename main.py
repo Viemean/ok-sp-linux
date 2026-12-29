@@ -43,6 +43,14 @@ def create_app(config):
     return app
 
 
+def apply_daily_startup(app, config):
+    if (config.get('oksp_start_from_ui') and not config.get('child_session')
+            and not app.args.get('task') and not app.args.get('headless')
+            and any(name == 'DailyUnifiedTask' for _, name in config.get('onetime_tasks', ()))
+            and app.global_config.get_config('高级').get('启动助手后自动运行一键日常') is True):
+        app.args['task'] = 'DailyUnifiedTask'
+
+
 def register_tasks(config, *, combat=False, activities=False):
     """专项入口保留专页，不带实时辅助。诊断入口不改。"""
     if not (combat or activities) or not any(tuple(item) in MANUAL_TASKS for item in config['onetime_tasks']):

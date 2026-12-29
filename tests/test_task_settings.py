@@ -53,16 +53,17 @@ def make(name):
     from src.tasks.DailyUnifiedTask import DailyUnifiedTask
     from src.tasks.HotelTask import HotelTask
     from src.tasks.GatherTask import GatherTask
+    from src.tasks.HerdTask import HerdTask
     from src.tasks.StreetHuntTask import StreetHuntTask
     from src.tasks.TrainingTask import TrainingTask
     cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
            'CoffeeTask': CoffeeTask, 'VineTask': VineTask, 'HotelTask': HotelTask, 'BountyTask': BountyTask,
-           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask}[name]
+           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask, 'HerdTask': HerdTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
 ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask',
-         'StreetHuntTask', 'GatherTask')
+         'StreetHuntTask', 'GatherTask', 'HerdTask')
 
 
 def first_screen():
@@ -75,7 +76,8 @@ def first_screen():
         'CoffeeTask': ['领取次数', '刷到空闲行程用完', '通关后进入下一关'],
         'VineTask': ['领取次数', '刷到空闲行程用完', '两倍速出牌'],
         'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
-        'GatherTask': ['起点巡逻点', '录一条新路线', '采集路线', '轮数', MAP_LOCK],
+        'GatherTask': ['操作方式'],
+        'HerdTask': ['刷哪种材料', '打几处就停', '录一条去聚集区的路', '总超时（秒）', MAP_LOCK],
         'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP, MAP_LOCK],
         'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE, MAP_LOCK],
     }
@@ -88,7 +90,7 @@ class LayoutTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = make(name)
-                keys = [k for k in task.default_config if not k.startswith('_')]
+                keys = [k for k in task.default_config if not k.startswith('_') and not task.config_type.get(k,{}).get("hidden")]
                 common = expected[name]
                 self.assertEqual(keys[:len(common)+1], [*common, ADVANCED])
                 self.assertIs(task.default_config[ADVANCED], False)
@@ -113,7 +115,7 @@ class LayoutTests(unittest.TestCase):
             'VineTask': [vine_plan.POLICY_OPTION, '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡',
                          '通关后切换下一位已解锁角色', '胜利领奖后继续下一关', '失败重挑战次数', '当前关为末关',
                          '总超时（秒）'],
-            'HotelTask': ['旅馆目标阵容', '旅馆偏好属性', '旅馆流派偏好', '选人后自动登记', '旅馆智能选卡',
+            'HotelTask': ['旅馆目标阵容', '选人后自动登记', '旅馆智能选卡', '自动刷新三选一', '伤害类型偏向',
                           '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], hotel_fight.DODGE,
                           '大招 Q', '技能 E', '自动放支援技', '支援技顺序', '总超时（秒）'],
         }
@@ -149,7 +151,7 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
                          ['一键日常', '自动战斗', '自动历练', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆（实验）', '自动悬赏',
-                          '自动刷狼人（实验）', '自动采集（实验）'])
+                          '自动刷狼人（实验）', '自动采集（实验）', '自动刷怪物材料（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
@@ -294,6 +296,25 @@ class SavedConfigTests(unittest.TestCase):
         plan = tr.estimate(dict(config, **{AUTO: True}), daily=True)
         return plan.max_runs, plan.max_energy
 
+    def test_gather_upgrade_preserves_patrol_and_explicit_modes(self):
+        from src.tasks import GatherTask as g
+        name = 'GatherTask'
+        self.assertEqual(self.load(name).config[g.MODE], g.AUTO)  # 新装
+        old = {g.gather.ROADS:['原巡逻路线'], g.gather.ROUNDS:3, g.gather.RECORD:False}
+        self.write(name, old)
+        with patch('src.daily_flow.modules.harvest_materials.require_catalog', side_effect=ValueError('无地图')):
+            task = self.load(name)
+            with patch.object(g.CombatTask, 'run') as patrol:
+                task.run()
+            patrol.assert_called_once_with()
+        disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+        self.assertEqual(disk[g.MODE], g.PATROL)
+        self.assertEqual({key:disk[key] for key in old}, old)
+        self.assertEqual(self.load(name).config[g.MODE], g.PATROL)
+        for explicit in (g.AUTO, g.JSON_MODE):
+            self.write(name, {**old, g.MODE:explicit})
+            self.assertEqual(self.load(name).config[g.MODE], explicit)
+
     def test_hotel_support_defaults_and_saved_choices(self):
         self.write('HotelTask', {combat.ATTACK: False, hotel_fight.DODGE: False})
         task = self.load('HotelTask')
@@ -412,7 +433,7 @@ class SavedConfigTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = self.load(name)
-                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
+                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
                     self.assertNotIn(MAP_LOCK, task.default_config)
                     continue
                 self.assertIs(task.config.get(MAP_LOCK), False)
@@ -435,6 +456,16 @@ class SavedConfigTests(unittest.TestCase):
             self.write('HotelTask', {'旅馆层级': level})
             self.assertEqual(self.load('HotelTask').config['旅馆层级'], level)
 
+    def test_hotel_strategy_migration_preserves_support_and_paid_refresh_choices(self):
+        for old, mode in [('输出优先', '伤害'), ('固定中间', '平衡'), ('生存优先', '保守')]:
+            with self.subTest(old=old):
+                self.write('HotelTask', {'旅馆选牌策略': old, '催化剂流派': '技能', '自动刷新三选一': False,
+                                         '自动放支援技': False, '支援技顺序': '4 号优先'})
+                expected = {'旅馆选牌策略': mode, '伤害类型偏向': '技能', '自动刷新三选一': False,
+                            '自动放支援技': False, '支援技顺序': '4 号优先', '大招 Q': False, '技能 E': False}
+                for config in (self.load('HotelTask').config, self.load('HotelTask').config):
+                    self.assertEqual({k: config[k] for k in expected}, expected)
+
     def test_hotel_free_rewards_default_on_and_keep_saved_off(self):
         key = '领取旅馆免费奖励'
         self.write('HotelTask', {'刷取次数': 2})
@@ -443,6 +474,34 @@ class SavedConfigTests(unittest.TestCase):
         self.assertIn(key, task.advanced_keys)
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
+
+    def test_hotel_refresh_default_on_keeps_saved_off_and_legacy_free_migrates_off(self):
+        key = '自动刷新三选一'
+        self.write('HotelTask', {'刷取次数': 1})
+        task = self.load('HotelTask')
+        self.assertIs(task.config[key], True)
+        self.assertIn(key, task.advanced_keys)
+        self.write('HotelTask', {key: False})
+        self.assertIs(self.load('HotelTask').config[key], False)
+        self.write('HotelTask', {'自动使用免费刷新': True})
+        migrated = self.load('HotelTask')
+        self.assertIs(migrated.config[key], False)
+        self.assertNotIn('自动使用免费刷新', migrated.config)
+
+    def test_hotel_refresh_migration_error_never_authorizes_paid_refresh(self):
+        name, paid = 'HotelTask', '自动刷新三选一'
+        # 老版仅免费授权 + 非法（不可哈希）策略，迁移会在旧免费键处理前抛出 TypeError。
+        for old_free in (True, False):
+            with self.subTest(old_free=old_free):
+                self.write(name, {'自动使用免费刷新': old_free, '旅馆选牌策略': []})
+                task = self.load(name)
+                self.assertIs(task.config[paid], False)
+                disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+                self.assertIs(disk[paid], False)
+                self.assertIs(self.load(name).config[paid], False)
+        # 正常新配置仍保留维护者明确默认开启。
+        self.write(name, {})
+        self.assertIs(self.load(name).config[paid], True)
 
     def test_vine_old_defaults_migrate_once(self):
         policy, shop, sale = '红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'
@@ -744,9 +803,9 @@ class OffscreenFormTests(unittest.TestCase):
             self.assertEqual(task.config['旅馆难度'], options[index])
 
     def test_minimap_switch_and_tip_are_visible_before_expanding(self):
-        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask'):
+        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
             with self.subTest(task=name):
-                task, form = self.form(name)
+                task, form = self.form(name, {'操作方式':'巡逻点路线'} if name=='GatherTask' else None)
                 self.assertIn(MAP_LOCK, self.visible(form))
                 row = form.config_widget_by_key[MAP_LOCK]
                 self.assertFalse(row.switch_button.isChecked())
