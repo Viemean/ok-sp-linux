@@ -191,6 +191,12 @@ class LinuxLiveInput:
         guard()
         return self.clickable()
 
+    @property
+    def busy(self) -> bool:
+        """当前有按住的键或鼠标键时返回 True，避免弹窗自动点击插队。"""
+        with self._lock:
+            return bool(self._held)
+
     def manual_keys_pressed(self) -> tuple[int, ...]:
         # Gamescope isolates the game session from host desktop keyboard/mouse.
         # Keep the contract explicit so combat/riding guards never call Win32 stubs.
