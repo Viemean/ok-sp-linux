@@ -868,10 +868,8 @@ def _controller(native, guard, on_attempt=None, *, own_left=False):
     # OK 的 _key_controller('left') 表示键盘左方向，左右鼠标复用其鼠标映射。
     guard()
     native.point = None
-    if own_left:
-        native._wait_keys_clear(guard, ours=1)
-    elif hasattr(native, '_wait_keys_clear'):
-        native._wait_keys_clear(guard)
+    if hasattr(native, '_wait_keys_clear'):
+        native._wait_keys_clear(guard, ours=1) if own_left else native._wait_keys_clear(guard)
     else:
         native.clickable()
     def linux_controller(button):

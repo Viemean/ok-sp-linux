@@ -186,6 +186,11 @@ class LinuxLiveInput:
             raise RuntimeError('输入后端不可用，未发送输入。')
         return True
 
+    def _wait_keys_clear(self, guard, *, ours=None, retries=1):
+        """兼容上游按键清理检查契约；Linux 通过 guard 与 clickable 校验运行态。"""
+        guard()
+        return self.clickable()
+
     def manual_keys_pressed(self) -> tuple[int, ...]:
         # Gamescope isolates the game session from host desktop keyboard/mouse.
         # Keep the contract explicit so combat/riding guards never call Win32 stubs.
