@@ -359,7 +359,7 @@ def short(name):
 
 def _build_widget(hwnd_of_game):
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtGui import QPainter
+    from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QWidget
 
     from src import linux_overlay_host
@@ -372,12 +372,16 @@ def _build_widget(hwnd_of_game):
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             self.setWindowTitle('ok-sp 打轴提示')
+            self._layer = linux_overlay_host.create_layer_overlay('ok-sp-axis')
             self.seen, self.rect_now, self.checked = None, None, 0.
             self.moved, self.old = 0., None  # 最近一次换步的时刻，和换步前各格的位置
             self.timer = QTimer(self)
             self.timer.setTimerType(Qt.TimerType.PreciseTimer)
             self.timer.timeout.connect(self.follow)
             self.timer.start(100)
+
+        def _shown(self):
+            return self._layer.visible if self._layer is not None else self.isVisible()
 
         def follow(self):
             try:
@@ -386,13 +390,14 @@ def _build_widget(hwnd_of_game):
                 if seen is None:
                     self._away()
                     return
-                if now-self.checked >= .25 or not self.isVisible():
+                placed = False
+                if now-self.checked >= .25 or not self._shown():
                     self.checked = now
                     place = self._place()
                     if place is None:
                         self._away()
                         return
-                    self._put(place)
+                    placed = self._put(place)
                 if self.timer.interval() != 16:
                     self.timer.start(16)
                 before, self.seen = self.seen, seen
@@ -401,24 +406,51 @@ def _build_widget(hwnd_of_game):
                 elif before.n != seen.n:
                     self.moved = now
                     self.old = places(before.axis, before.n, self.strip_height(), before.missed)
-                if seen != before or now-self.moved <= SLIDE+.05 or seen.wrong is not None and now-seen.wrong <= RED+.05:
-                    self.update()
+                need_draw = (placed or seen != before or now-self.moved <= SLIDE+.05
+                             or seen.wrong is not None and now-seen.wrong <= RED+.05)
+                if need_draw:
+                    if self._layer is not None:
+                        self._render_layer(now)
+                    else:
+                        self.update()
             except Exception:
                 self.timer.stop()
-                self.hide()
+                self._away()
 
         def _away(self):
             self.seen = None
-            if self.isVisible():
+            if self._layer is not None:
+                self._layer.hide()
+                self.rect_now = None
+            elif self.isVisible():
                 self.hide()
                 self.rect_now = None
             if self.timer.interval() != 100:
                 self.timer.start(100)
 
         def _put(self, place):
+            if self._layer is not None:
+                changed = place != self.rect_now or not self._layer.visible
+                self.rect_now = place
+                return changed
             if place != self.rect_now or not self.isVisible():
                 linux_overlay_host.place_overlay(self, place)
                 self.rect_now = place
+                return True
+            return False
+
+        def _render_layer(self, now):
+            if self.seen is None or self.rect_now is None:
+                return
+            left, top, right, bottom = self.rect_now
+            width, height = max(1, right - left), max(1, bottom - top)
+            image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(0)
+            painter = QPainter(image)
+            painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+            paint_strip(painter, width, round(height / (1 + NOTE_LINE)), self.seen, now, self.old, (now - self.moved) / SLIDE)
+            painter.end()
+            self._layer.present_image(self.rect_now, image)
 
         def _place(self):
             """首领血条和倒计时下面，现在这步在正中。游戏没开或不在前台时不显示。"""
@@ -434,7 +466,10 @@ def _build_widget(hwnd_of_game):
             return (left, top, left+wide, top+high+round(high*NOTE_LINE))
 
         def strip_height(self):
-            return round(self.height()/(1+NOTE_LINE))
+            if self.rect_now is not None:
+                h = max(1, self.rect_now[3] - self.rect_now[1])
+                return round(h / (1 + NOTE_LINE))
+            return round(self.height() / (1 + NOTE_LINE))
 
         def paintEvent(self, _event):
             if self.seen is not None:

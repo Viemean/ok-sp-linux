@@ -306,10 +306,17 @@ def install(open_map):
             self.setAttribute(Qt.WA_ShowWithoutActivating)
             self.setAttribute(Qt.WA_TransparentForMouseEvents)
             self.setWindowTitle('ok-sp 采集地图')
+            self._layer = linux_overlay_host.create_layer_overlay('ok-sp-harvest')
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.refresh)
             self.timer.start(120)
             self.source = self.image = self.data = None
+
+        def _hide_all(self):
+            if self._layer is not None:
+                self._layer.hide()
+            else:
+                self.hide()
 
         def refresh(self):
             global map_request
@@ -330,7 +337,7 @@ def install(open_map):
                             and data[2][0].get('name') == external_map.material)
                 rect = linux_overlay_host.game_window_rect(getattr(feed, 'game', None)) if feed else None
                 if separate or not data or monotonic()-data[0] > 1 or rect is None or not linux_overlay_host.is_game_foreground():
-                    self.hide()
+                    self._hide_all()
                     self.source = self.image = self.data = None
                     return
                 if self.source is not feed:
@@ -340,12 +347,25 @@ def install(open_map):
                 self.data = data
                 x, y, w, h = rect
                 width = round(w*.205)
-                self.setGeometry(x+w-width-round(w*.02), y+round(h*.21), width, round(width*.75))
-                if not self.isVisible():
-                    self.show()
-                self.update()
+                height = round(width*.75)
+                left, top = x+w-width-round(w*.02), y+round(h*.21)
+                if self._layer is not None:
+                    canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+                    canvas.fill(0)
+                    p = QPainter(canvas)
+                    try:
+                        p.scale(width/360, height/270)
+                        paint(p, self.image, self.data)
+                    finally:
+                        p.end()
+                    self._layer.present_image((left, top, left+width, top+height), canvas)
+                else:
+                    self.setGeometry(left, top, width, height)
+                    if not self.isVisible():
+                        self.show()
+                    self.update()
             except Exception:
-                self.hide()
+                self._hide_all()
 
         def paintEvent(self, event):
             if self.data:

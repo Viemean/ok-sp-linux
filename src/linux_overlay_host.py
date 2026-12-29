@@ -131,3 +131,101 @@ def cursor_client_pos(hwnd: int | None = None, window=None) -> tuple[int, int, i
     if not (0 <= x < w and 0 <= y < h):
         return None
     return (x, y, w, h)
+
+
+_wl_lib = None
+_wl_lib_lock = threading.Lock()
+
+
+def _load_wl_overlay_lib():
+    global _wl_lib
+    with _wl_lib_lock:
+        if _wl_lib is not None:
+            return _wl_lib or None
+        import ctypes
+        import os
+        from pathlib import Path
+        if os.environ.get('QT_QPA_PLATFORM') == 'offscreen' or not os.environ.get('WAYLAND_DISPLAY'):
+            _wl_lib = False
+            return None
+        so_path = Path(__file__).resolve().parent / 'native' / 'libwl_overlay.so'
+        if not so_path.is_file():
+            _wl_lib = False
+            return None
+        try:
+            lib = ctypes.CDLL(str(so_path))
+            lib.wl_overlay_create.argtypes = [ctypes.c_char_p]
+            lib.wl_overlay_create.restype = ctypes.c_void_p
+            lib.wl_overlay_present.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ]
+            lib.wl_overlay_present.restype = ctypes.c_int
+            lib.wl_overlay_hide.argtypes = [ctypes.c_void_p]
+            lib.wl_overlay_hide.restype = None
+            lib.wl_overlay_destroy.argtypes = [ctypes.c_void_p]
+            lib.wl_overlay_destroy.restype = None
+            _wl_lib = lib
+            return lib
+        except Exception:
+            logger.debug('libwl_overlay.so unavailable', exc_info=True)
+            _wl_lib = False
+            return None
+
+
+class LayerOverlaySurface:
+    """Click-through, focus-free Wayland zwlr_layer_shell_v1 overlay surface."""
+
+    def __init__(self, lib, handle: int):
+        self._lib = lib
+        self._handle = handle
+        self.visible = False
+
+    def present_image(self, place: tuple[int, int, int, int], image) -> bool:
+        if not self._handle:
+            return False
+        import ctypes
+        from PySide6.QtGui import QImage
+        left, top, right, bottom = place
+        width = max(1, int(right - left))
+        height = max(1, int(bottom - top))
+        if image.format() != QImage.Format.Format_ARGB32_Premultiplied:
+            image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        ptr = image.bits()
+        addr = ctypes.c_void_p(
+            int(ptr) if isinstance(ptr, int) else ctypes.addressof(ctypes.c_char.from_buffer(ptr))
+        )
+        rc = self._lib.wl_overlay_present(
+            self._handle, max(0, int(left)), max(0, int(top)),
+            width, height, addr, int(image.bytesPerLine()),
+        )
+        self.visible = rc == 0
+        return self.visible
+
+    def hide(self) -> None:
+        if self._handle and self.visible:
+            self._lib.wl_overlay_hide(self._handle)
+            self.visible = False
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.wl_overlay_destroy(self._handle)
+            self._handle = None
+            self.visible = False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def create_layer_overlay(namespace: str = 'ok-sp-overlay') -> LayerOverlaySurface | None:
+    """Create a Wayland layer-shell overlay if available; returns None otherwise."""
+    lib = _load_wl_overlay_lib()
+    if lib is None:
+        return None
+    handle = lib.wl_overlay_create(namespace.encode('utf-8'))
+    if not handle:
+        return None
+    return LayerOverlaySurface(lib, handle)
