@@ -203,6 +203,53 @@ class ReadingTests(unittest.TestCase):
         self.words = [('战斗失败', 958, 242), ('提示', 959, 310), ('复苏', 960, 989)]
         self.assertEqual(ui.outcome(self.frame, self.task), (ui.BEATEN, (960, 989)))
 
+    def test_questioned_rejects_empty_and_single_mark_and_accepts_split_marks(self):
+        for words in ([], [('', 600, 692)], [('   ', 600, 692)], [('?', 600, 692)], [('？', 600, 692)],
+                      [('WANTED', 550, 692), ('', 600, 692)], [('哈曼特?', 600, 692)],
+                      [('哈曼特', 560, 692), ('？？？', 680, 692)]):
+            self.words = words
+            self.assertFalse(ui.questioned(self.frame, self.task, ui.OFFER_AREA, ui.OFFER_TILT), words)
+        for words in ([('？？？', 600, 692)], [('???', 600, 692)], [('？？', 600, 692)],
+                      [('？', 580, 692), ('？', 600, 692), ('？', 620, 692)],
+                      [('icense', 520, 680), ('？？？', 600, 692)]):
+            self.words = words
+            self.assertTrue(ui.questioned(self.frame, self.task, ui.OFFER_AREA, ui.OFFER_TILT), words)
+
+    def test_outcome_joins_split_and_reversed_boxes_in_reading_order(self):
+        # 倒序且同行纵坐标微抖动时仍按行从左到右拼接。
+        self.words = [('已达成', 1020, 287), ('悬赏目标', 900, 293), ('成功', 1000, 237), ('挑战', 920, 243),
+                      ('查看其他悬赏', 960, 985)]
+        self.assertEqual(ui.outcome(self.frame, self.task), (ui.CAUGHT, (960, 985)))
+        # 带装饰符或合并成单框仍可识别，但缺「挑战成功」照样拒绝。
+        self.words = [('★挑战成功悬赏目标已发现', 960, 260), ('前往', 960, 985)]
+        self.assertEqual(ui.outcome(self.frame, self.task), (ui.FOUND, (960, 985)))
+        self.words = [('悬赏目标', 900, 290), ('已达成', 1020, 290), ('查看其他悬赏', 960, 985)]
+        self.assertIsNone(ui.outcome(self.frame, self.task))
+        self.words = [('失败', 990, 242), ('战斗', 930, 242), ('复苏', 960, 989)]
+        self.assertEqual(ui.outcome(self.frame, self.task), (ui.BEATEN, (960, 989)))
+
+    def test_accept_tolerates_icon_speck_and_split_but_rejects_taken_or_blocked(self):
+        for words, expected in (
+            ([('F接取', 1098, 714)], (1098, 714)),
+            ([('[F]接取', 1098, 714)], (1098, 714)),
+            ([('口接取悬赏令', 1098, 714)], (1098, 714)),
+            ([('接取>', 1098, 714)], (1098, 714)),
+            ([('接取悬', 1070, 714), ('赏令', 1130, 714)], (1100, 714)),
+            ([('F', 1040, 714), ('接取', 1100, 714)], (1100, 714)),
+            ([('   ', 1040, 690), ('接取', 1098, 730)], (1098, 730)),
+        ):
+            self.words = words
+            self.assertEqual(ui.accept(self.frame, self.task), expected, words)
+        for bad in (
+            [('已接取', 1098, 714)], [('已接取悬赏令', 1098, 714)],
+            [('已', 1050, 714), ('接取', 1100, 714)],
+            [('不可接取', 1098, 714)], [('无法接取', 1098, 714)], [('放弃接取', 1098, 714)],
+            [('请前往接取任务', 1098, 714)], [('10接取', 1098, 714)],
+            [('接取', 1030, 714), ('接取', 1160, 714)],
+        ):
+            self.words = bad
+            self.assertIsNone(ui.accept(self.frame, self.task), bad)
+
     def test_leads_are_the_circles_around_the_target_with_finished_ones_last(self):
         frame = np.full((1080, 1920, 3), 60, np.uint8)
         for point in ((770, 789), (1168, 786), (966, 640)):  # 最后一个离中间太近，是大头像的花边

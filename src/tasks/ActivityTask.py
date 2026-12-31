@@ -4,7 +4,7 @@ from ok.ui.qt.kit import icon
 
 from src import task_settings
 from src.daily_flow import extras, stop_outcome
-from src.daily_flow.actions import acquire_window_lease
+from src.daily_flow.actions import acquire_window_lease, task_input
 from src.daily_flow.activities import run_activity
 from src.daily_flow.failure import COFFEE_RECORD, coffee_result
 from src.daily_flow.journal import ActionJournal, classify_block
@@ -54,16 +54,17 @@ class _ActivityTask(stop_outcome.StopReport, BaseSPTask):
             if self.will_claim:
                 journal = journal.for_module(self.mode)
             journal.assert_clear()
-            native = self.executor.interaction.foreground_input()
-            try:
+            with task_input(self) as native:
                 extras.notify_started(self)
+                if getattr(native, 'window_pos', False) is True:
+                    method = '鼠标增量跟随（松开后重放）' if getattr(native, 'track_motion', False) is True else '仅移窗'
+                    self.info_set('输入方式', f'后台 PostMessage · WindowPos，{method}，任务结束归位')
+                elif getattr(native, 'is_background', False) is True:
+                    protected = getattr(native, 'protect_mouse', False) is True
+                    self.info_set('输入方式', '后台 PostMessage，同步光标并归位' + ('，短时鼠标保护' if protected else ''))
                 status = run_activity(self, native, lease, journal, self.mode,
                                       self.player, self.templates)
                 self.show_outcome(status)
-            finally:
-                monitors = native.hwnd_window.visible_monitors
-                if native in monitors:
-                    monitors.remove(native)
 
 
 class CoffeeTask(_ActivityTask):
@@ -168,7 +169,7 @@ class VineTask(_ActivityTask):
                 CLAIMS: '按份数计，0 不领奖，每份消耗 5 点行程。',
                 CLAIM_ALL: '默认关。开启后忽略领取次数，一直领奖重开直到空闲行程不足 5 点。',
                 SPEED_OPTION: '使用游戏自带的倍速按钮，下一局也会保留。',
-                POLICY_OPTION: '默认 E_s。',
+                POLICY_OPTION: '默认 E_s。精算最优会推演补牌、成长和商店选择。',
                 SHOP_OPTION: '只用本局线索，不消耗行程。关闭后不买、不卖、不更换。',
                 REFRESH_OPTION: '只花本局的秘密线索，每家店最多换两次。',
                 SALE_OPTION: '出售不可撤销。',
@@ -181,7 +182,7 @@ class VineTask(_ActivityTask):
             tips={
                 CLAIMS: '失败结算也会领取。大于 0 时按已核验份数重开当前关，达到即停。一次可领多份，不超过剩余次数和空闲行程。',
                 REFRESH_OPTION: '仅在线索商店开启时生效。上游经典和 E_s 在符合条件的 14 回合局每店最多花 9 枚线索更换商品。',
-                SALE_OPTION: '仅 E_s 和「高分稳过」支持换卡，须开启线索商店。出售不可撤销。',
+                SALE_OPTION: '仅 E_s、「高分稳过」和「精算最优」支持换卡，须开启线索商店。出售不可撤销。',
                 vine.RETRY_OPTION: '失败后最多免费重开几次；通关后重新计数。',
                 NEXT: '免费模式胜利后跳过奖励并前往下一关；付费模式由「胜利领奖后继续下一关」控制。标记末关不切关。',
                 TIMEOUT: '到时即停，不因重挑战、购物或换回合延长。已保存的值不会自动改动，旧版默认是 900 秒，'
@@ -206,9 +207,7 @@ class VineTask(_ActivityTask):
                                             getattr(self, 'vine_free', ''), getattr(self, 'vine_claimed', ''))
 
     def run(self):
-        from ok import og
         from src.daily_flow.modules import vine_reward, vine_shop
-        self.vine_retry = og.global_config.get_config('高级')
         if self.config.get(vine_shop.OPTION) is False:
             self.log_info('没开用线索升级牌型，后面的关容易打不过')
         if self.config.get(TIMEOUT) == OLD_VINE_TIMEOUT:

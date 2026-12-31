@@ -4,6 +4,7 @@
 不另写识别。未配置队列（键缺失或空列表）时独立入口沿用原单目标流程。
 """
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from types import SimpleNamespace
 
 from src.daily_flow.modules import training_return, training_run
@@ -225,6 +226,8 @@ def _carried(sample, balance, receipt):
         return sample
     last = [None]
 
+    # execute 按原取帧函数签名判断是否能优先识别结算页，旧取帧函数不收 prefer_result。
+    @wraps(sample)
     def checked(reward=False, **options):
         view = sample(reward, **options)
         if (not reward and not any(r.entered for r in receipt.rounds) and view.page in _PRE_ENTRY
@@ -308,7 +311,7 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
                     raise TrainingSkip(str(error)) from error
             message = training_run.run_rounds(
                 current, task, native, lease, journal, sample, session.guard, target=item.target,
-                receipt=entry.receipt, direct_only=True, turn_probe=session.turn_probe,
+                receipt=entry.receipt, direct_only=True, prepare=prepare, turn_probe=session.turn_probe,
                 measure_turn=session.measure_turn, expected_energy=expected)
         except TrainingSkip as error:
             entered = any(r.entered or r.submitted for r in entry.receipt.rounds)

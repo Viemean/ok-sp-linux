@@ -105,6 +105,45 @@ class VineRolesEntryFixTests(unittest.TestCase):
         self.assertNotIn('click', state)
         self.assertEqual(state['unconfirmed'], '按钮')
 
+    def test_locked_hint_inside_button_stops_on_first_frame(self):
+        texts = {vine.CAROUSEL_RULE_BOX: ROLE_RULES[4], (1490, 910, 1850, 985): '知名度5级且通关红蔷薇难度V'}
+        marks = {'vine_title': (158, 63)}
+        for dim in (False, True):
+            with self.subTest(dim=dim):
+                if dim:
+                    marks['vine_challenge'] = (1680, 940)
+                    self.frame[916:965, 1521:1828] = 45
+                state = self._read(vine.Player(), marks, texts)
+                self.assertEqual(state['page'], 'stuck')
+                self.assertIs(state['role_unlocked'], False)
+                self.assertEqual(state['label'], '当前选中角色「边沁」尚未解锁，未进入挑战')
+                self.assertNotIn('click', state)
+
+    def test_button_interior_cannot_supply_progress_or_ongoing_run(self):
+        for text in ('挑战', '已通关0/3', '进行中:难度I2/12', ''):
+            with self.subTest(text=text):
+                texts = {vine.CAROUSEL_RULE_BOX: ROLE_RULES[4], (1490, 910, 1850, 985): text}
+                state = self._read(vine.Player(), {'vine_title': (158, 63)}, texts)
+                self.assertEqual((state['page'], state['unconfirmed']), ('unknown', '进度'))
+                self.assertNotIn('click', state)
+
+    def test_bright_challenge_or_existing_status_skips_interior_ocr(self):
+        def read(frame, task, box):
+            self.assertNotEqual(box, (1490, 910, 1850, 985))
+            return texts.get(box, '')
+
+        marks = {'vine_title': (158, 63), 'vine_challenge': (1680, 940)}
+        texts = {vine.CAROUSEL_RULE_BOX: ROLE_RULES[4]}
+        with patch.object(vine, '_text', side_effect=read):
+            state = vine.Player().step(self.frame, self.task, self._hit(marks))
+            self.assertEqual(state['unconfirmed'], '进度')
+            self.frame[916:965, 1521:1828] = 45
+            for box in ((1500, 972, 1840, 1016), (1627, 976, 1760, 1010)):
+                texts = {vine.CAROUSEL_RULE_BOX: ROLE_RULES[4], box: '已通关0/3'}
+                state = vine.Player().step(self.frame, self.task, self._hit(marks))
+                self.assertEqual(state['unconfirmed'], '按钮')
+                self.assertNotIn('click', state)
+
     def test_selected_status_without_printed_name_proves_role_but_is_not_chapter_progress(self):
         """左侧角色规则和挑战按钮归属的进度行来自同一帧；不依赖进程记忆。"""
         marks = {'vine_title': (158, 63), 'vine_challenge': (1680, 940)}

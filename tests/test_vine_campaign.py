@@ -156,7 +156,7 @@ class CampaignTests(unittest.TestCase):
             handle.assert_not_called()
             local.archive_vine_shop_after_new_game.assert_not_called()
             self.assertIn(('activity_shop',(1209,968)),self.inputs)
-            self.simulate([stage]*3+[hand]*2+[shop]*4)
+            self.simulate([stage]*3+[hand]*2+[shop]*5)
             local.archive_vine_shop_after_new_game.assert_called_once()
             handle.assert_called_once()
 

@@ -193,10 +193,68 @@ class PendingStartTests(RunCase):
 
 
 class CombatTests(RunCase):
+    def test_interrupted_restore_preserves_original_conclusion(self):
+        from src.daily_flow import battle_mode as mode
+        from src.daily_flow.window_retry import hard_stop
+
+        def attempt(entry, reason, interruption):
+            INTERRUPTIONS.clear()
+            self.shown.clear()
+            task = self.make('CombatTask' if entry == 'combat' else 'TrainingTask', **{
+                mode.RESTORE: bool(interruption), tr.ALLOW: True, tr.BUDGET: 120,
+                tr.TARGET: '日常筹备', '日常筹备': A, '按培养目标选副本': False,
+                tq.ENABLE: entry == 'queue', tq.QUEUE: [queues.item(A, 1)]})
+            task.start_time, task.sleep = object(), lambda seconds: None
+            reached = []
+
+            def run(*args, **kwargs):
+                if interruption:
+                    task._restore_mode = 7
+                INTERRUPTIONS.blocked = '已恢复的遮挡'
+                if reason:
+                    raise RuntimeError(reason)
+                return '已识别目标完成，已停止单场任务'
+
+            def check():
+                reached.append((len(self.shown), len(self.window.visible_monitors)))
+                if interruption == 'mouse':
+                    raise hard_stop('检测到按键或鼠标按下（左键）')
+                if interruption == 'error':
+                    raise RuntimeError('窗口失焦')
+                task._f10_run = task.start_time
+                mode.check_key_runtime(task)
+
+            native = NS(hwnd_window=self.window, identity=7, check=check)
+            self.bind(task, native, NS(check_enabled=lambda **kw: None, feature_set=None, next_frame=None))
+            task.run_flow = run
+            with (patch('src.daily_flow.player_input.PlayerInput') as listen,
+                  patch.object(tr, 'run_training', run), patch.object(tq, 'run_queue', run)):
+                listen.return_value.__enter__.return_value.any_input = False
+                line = self.finish(task, RuntimeError if reason else None)
+            if reason:
+                self.assertEqual(str(self.error), reason)
+            if interruption:
+                self.assertEqual(reached, [] if reason else [(0, 1)])
+                # 途中的急停留着，结论不变；只是出错的不算急停
+                self.assertEqual(bool(INTERRUPTIONS.hard_stop), not reason and interruption != 'error')
+                self.assertEqual(INTERRUPTIONS.blocked, '已恢复的遮挡')
+                self.assertEqual(task.info['操作模式'], mode.REMINDER)
+                self.assertEqual(line, task.outcome.headline())
+            return line
+
+        for entry in ('combat', 'single', 'queue'):
+            for reason in (None, '限时战斗任务达到总超时', '页面已切换，未发送历练操作'):
+                original = attempt(entry, reason, None)
+                for interruption in ('f10', 'mouse', 'error'):
+                    with self.subTest(entry=entry, reason=reason, interruption=interruption):
+                        self.assertEqual(attempt(entry, reason, interruption), original)
+
     def fight(self, sequence='30A', **options):
         """用 tests/test_combat_entries.py 的画面和按键替身，但从 CombatTask.run 进入。"""
+        from src import combat_preferences
         real = combat.run_combat
         task = self.make('CombatTask')
+        task.shared_preferences = combat_preferences.DEFAULTS.copy()
         self.task = task
         self.enterContext(patch.object(importlib.import_module('src.tasks.CombatTask').battle_mode, 'available',
                                        return_value=False))
@@ -536,6 +594,7 @@ class HotelTests(RunCase):
             ('绕了 15 次仍被挡住，离门还有 6 米，已停下', '运行停止'),
             ('已点击退出结算，未确认回到旅馆或大世界，本局不计入完成。', '等待超时'),
             ('选牌页没有进展，已停止输入。', '等待超时'),
+            ('检测到旅馆首次教学引导，未操作，请手动完成首次教学后再启动', '运行停止'),
             (hotel.TAKEN_OVER, '手动接管')]
         for value, kind in cases:
             with self.subTest(str(value)[:24]):
@@ -1334,6 +1393,24 @@ class VineTests(RunCase):
 
 
 class KnownTextTests(unittest.TestCase):
+    def test_window_pos_stop_reasons_keep_background_guidance(self):
+        from src.daily_flow.failure import Kind, RECONNECT, known_cause
+        for reason in ('无法归位，请检查游戏是否为普通窗口模式', '截图目标已切换，未移动窗口', '窗口已被移动或更换，停止移窗'):
+            with self.subTest(reason=reason):
+                cause = known_cause('WindowPos ' + reason + '。')
+                self.assertIs(cause.kind, Kind.STOPPED)
+                self.assertEqual(cause.action, RECONNECT)
+        foreground = known_cause('WindowPos 游戏回到前台，停止后台输入。')
+        self.assertIs(foreground.kind, Kind.FOCUS)
+        self.assertIn('其他应用留在前台', foreground.action)
+        exposed = known_cause('WindowPos 游戏原位或移窗位置失去遮挡，停止输入。')
+        self.assertIs(exposed.kind, Kind.STOPPED)
+        self.assertIn('遮挡游戏', exposed.action)
+        pointer = known_cause('WindowPos 请将鼠标留在遮挡游戏的其他窗口上，停止点击。')
+        self.assertIs(pointer.kind, Kind.STOPPED)
+        self.assertIn('遮挡游戏', pointer.action)
+
+
     def test_gather_stop_causes_match_actual_inputs_and_preserve_unknown_results(self):
         from src.daily_flow.failure import Kind, known_cause
         cases = {
@@ -1364,6 +1441,18 @@ class KnownTextTests(unittest.TestCase):
                     self.assertIs(cause.kind, kind)
         for text in ('小地图定位中断，已经覆盖原路线', '请先点「其它操作」为「材料」勾选本地或社区 JSON 路线，再运行'):
             self.assertIsNone(known_cause(text))
+
+    def test_local_map_line_stop_reasons_do_not_imply_rewards(self):
+        from src.daily_flow.failure import Kind, known_cause
+        for message,kind in (
+            ('请先勾选地图路线',Kind.NOT_SUBMITTED),
+            ('本机地图路线已更新，请重启并重新勾选',Kind.NOT_SUBMITTED),
+            ('缺少本机地图路线 JSON，请导入有权使用的资料后重启',Kind.NOT_RUN),
+            ('地图路线不连续或终点不符，未移动',Kind.NOT_RUN),
+            ('地图规划路线未确认靠近，已停止剩余路线；实际拾取以游戏为准',Kind.UNRECOGNIZED),
+        ):
+            self.assertIs(known_cause(message).kind,kind)
+        self.assertIsNone(known_cause('地图路线全部拾取成功'))
 
     def test_idle_balance_messages_keep_the_same_result(self):
         from src.daily_flow.failure import Kind, known_cause
@@ -1451,6 +1540,59 @@ class KnownTextTests(unittest.TestCase):
                            and run not in ('红藤领奖未提交', '张新帧仍未恢复')]  # 由 Claim.text 拼成；来自未合入的 #138
                 self.assertEqual(missing, [])
 
+    def test_training_aim_stops_keep_their_actual_reason(self):
+        """星芒对中、引路和领奖前落位停手时，要让玩家看到真实原因和下一步。"""
+        from src.daily_flow.failure import Kind, known_cause
+        for text in ('对中复核未确认领奖场景，未前进或按 F',
+                     '领奖点对中后位置不稳定，未前进或按 F，请人工核对',
+                     '对中复核期间发生重连，未向领奖点前进'):
+            self.assertIn('手动', known_cause(text).action)
+        visited = '手动走到奖励处领取，或放弃本场奖励'
+        for text in (
+            '历练连续对中循环参数无效',
+            '历练连续对中鼠标回中失败，已停止转动',
+            '历练连续转向线程未按时停止，已停止输入',
+            '后台输入模式不支持历练连续对中，未调整视角',
+            '不支持的并发活动点按',
+        ):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason), (Kind.STOPPED, text))
+        for text in ('历练连续对中起点被遮挡，未调整视角', '历练连续对中鼠标未到起点，未调整视角'):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason), (Kind.FOCUS, text))
+        for text in (
+            '已连续寻找 60 秒仍未观察到蓝白星芒；未前进、未按 F',
+            '已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F',
+            '领奖点引路尝试 4 次仅转 1 次，未观察到蓝白星芒，停止输入',
+            '领奖点引路转向未执行（窗口失焦），停止输入',
+            '领奖点对中尝试 6 次后仍无法前进（已转 2 次），停止输入',
+            '领奖点对中 6 次后仍在 x=1234（dx=18），停止转向',
+            '领奖点对中转向未执行（动作超时），停止输入',
+            '一次 6.0 秒长按后仍在战后移动页，F 连点 8 次；未确认领奖页，未重复按 F 或领取',
+            '领奖点对中并冲刺 6.0 秒后未确认领奖页；连点 F 8 次，最后页面 未知，未提交领取',
+            '领奖点对中并冲刺 6.0 秒后未确认领奖页；连点 F 2 次，最后页面 未知页，未提交领取；提前松手原因：新帧未见领奖星芒',
+            '领奖点对中并冲刺 2.0 秒后未确认领奖页；连点 F 1 次，最后页面 reward_world，未提交领取；提前松手原因：观察异常（RuntimeError: 窗口或前台校验失败）',
+        ):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason, cause.action), (Kind.STOPPED, '未确认领奖交互，未提交领取', visited))
+
+
+    def test_unexpected_settlement_during_approach_requires_manual_check(self):
+        from src.daily_flow.failure import Kind, known_cause
+        cause = known_cause('星芒接近中发生重连，恢复后页面 single，未补按 F 或提交领取')
+        self.assertEqual(cause.kind, Kind.STOPPED)
+        self.assertIn('重连', cause.reason)
+        self.assertIn('核对', cause.action)
+        cause = known_cause('星芒接近时已见结算页，未提交领取，请人工核对')
+        self.assertEqual(cause.kind, Kind.STOPPED)
+        self.assertIn('未提交', cause.reason)
+        self.assertIn('核对', cause.action)
 
     # (文件, 哪些函数的返回文字会成为任务结果)。raise、stop()、skip() 和 reason= 一律核对。
     REACHABLE = {
@@ -1550,6 +1692,7 @@ class KnownTextTests(unittest.TestCase):
         '…。未发送输入，也未改变分辨率。': ['客户区 800×600 不是 16:9，请调整为无黑边的 16:9 窗口。未发送输入，也未改变分辨率。'],
         '…，已停止单场任务': ['已识别目标完成，已停止单场任务', '单目标已完成，停止战斗，已停止单场任务'],
         '看到…，已松键，交回旅馆复核': ['看到战斗失败提示，已松键，交回旅馆复核'],
+        '历练返回前画面变化，最后确认：…，没有按键': ['历练返回前画面变化，最后确认：地图，没有按键'],
         '…超过 … 秒，已松键停下': ['看不到目标标记超过 4 秒，已松键停下', '读不到目标距离超过 4 秒，已松键停下'],
         '… …，扣除本场 … 后低于预留 …，…': ['读到余额 60，扣除本场 30 后低于预留 45，未进入',
                                  '预计余额（未核实） 60，扣除本场 30 后低于预留 45，未领奖'],

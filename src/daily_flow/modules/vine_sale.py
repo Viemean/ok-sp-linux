@@ -123,15 +123,21 @@ def execute_sale(task,native,lease,journal,read,guard,*,offer,index,held,all_off
         return None
     card = held[index]
     stock_before = capacity,capacity
-    from src.daily_flow.modules.vine_plan import ES_POLICY, HIGHSCORE_POLICY, POLICY_OPTION
+    from src.daily_flow.modules.vine_plan import ES_POLICY, HIGHSCORE_POLICY, PRECISION_POLICY, POLICY_OPTION
     bound_policy = plan_policy
     if bound_policy is None and strategy is not None:
         bound_policy = getattr(strategy, 'last_sale_policy', None) or getattr(strategy, 'policy', None)
     policy = bound_policy if bound_policy is not None else task.config.get(POLICY_OPTION)
+    if policy == PRECISION_POLICY:
+        from src.daily_flow.vine_engine.precision_shop import refund_for
+        if (refund_for(card) != refund or offer.category != 'white' or offer.owned != capacity
+                or type(offer.price) is not int or not 1 <= offer.price <= min(18, before + refund)):
+            return None
+
     def enabled():
         if (task.config.get(SALE_OPTION) is not True
                 or task.config.get('使用秘密线索升级牌型') is not True
-                or policy not in (ES_POLICY, HIGHSCORE_POLICY)
+                or policy not in (ES_POLICY, HIGHSCORE_POLICY, PRECISION_POLICY)
                 or task.config.get(POLICY_OPTION) != policy
                 or not _replacement_eligible(task, offer)):
             return False
@@ -179,6 +185,9 @@ def execute_sale(task,native,lease,journal,read,guard,*,offer,index,held,all_off
     def proposal(frame, hit):
         check_input()
         if unchanged(frame, hit):
+            if policy == PRECISION_POLICY and not any(
+                    offer.matches(a) for a in all_offers(frame, task, hit, include_full=True)):
+                return None
             return read_sale(frame, task, row, card, held, refund)
 
     plan=ActionPlan('vine','shop_sell','shop','vine_sell',

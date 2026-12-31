@@ -319,6 +319,59 @@ class QueueRunTests(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
         self.assertEqual(self.game.energy, 240-120)
 
+    def second_settlement(self, *, got=True):
+        """第二项带入余额。结算页只命中背景 HUD，标题、获得和退出均需读字。"""
+        import numpy as np
+        from src import resolution
+        from src.daily import Word
+
+        game = FakeGame(self)
+        original = game.open_session
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        marks = {'hud_h': (335, 54), 'hud_alt': (1838, 104)}
+        text = [('历练成功', 960, 242), ('退出历练', 706, 988)]
+        if got:
+            text.append(('获得', 959, 285))
+
+        def words(task, image, box):
+            x, y, r, b = box
+            return [Word(t, u/1920, v/1080) for t, u, v in text if x <= u < r and y <= v < b]
+
+        def session(*args, **kwargs):
+            active = original(*args, **kwargs)
+            if game.target == B:
+                read = active.sample
+
+                def sample(reward=False, *, prefer_result=False, **options):
+                    view = read(reward, **options)
+                    if view.page != 'result':
+                        self.assertFalse(prefer_result)
+                        return view
+                    return tr.recognize(frame, self.task, lambda name, *a: marks.get(name),
+                                        in_run=reward, target=B, prefer_result=prefer_result)
+                active.sample = sample
+            return active
+
+        game.open_session = session
+        with patch.object(resolution, '_LAST_SOURCE', [(3840, 2160)]), patch.object(tr, '_read', words):
+            self.run_queue([item(A, 1), item(B, 1)], game=game, budget=60,
+                           before_run=lambda task: setattr(task, 'ocr', lambda **kw: []))
+
+    def test_second_item_settlement_ocr_precedes_translucent_hud(self):
+        self.second_settlement()
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 2)
+        self.assertEqual(self.count('training_result', B), 1)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_second_item_missing_got_keeps_pending_and_does_not_repeat(self):
+        with self.assertRaisesRegex(RuntimeError, '未确认历练下一步'):
+            self.second_settlement(got=False)
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 1)
+        self.assertEqual(self.count('training_result', B), 0)
+        self.assertTrue(self.journal.has_pending())
+
     def test_skipped_first_item_passes_its_budget_to_the_next(self):
         # PR #77 对照：总预算 30 只够一场，计划给后项 0 场；首项不可直达并安全返回后，预算递补到后项。
         result = self.run_queue([item(A, 1), item(B, 1)], budget=30, unavailable={A})

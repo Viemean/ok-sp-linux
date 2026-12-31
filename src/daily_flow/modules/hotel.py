@@ -251,7 +251,6 @@ def run_hotel(task, native, lease, journal, receipt=None):
     supplied = False  # 这间补给房已经回过血、买过东西
     pending_raw_names = None
     owned = set()     # 本局选中的牌名
-    pending_raw_names = None
     reward_misses = 0
     reward_done = False
     reward_seen = reward_scanned = False
@@ -284,16 +283,12 @@ def run_hotel(task, native, lease, journal, receipt=None):
     refresh_journal = None
 
     def _exact_card_names(frame, kind):
-        from src.daily_flow.modules.hotel_catalog import exact_item
         titles = (hotel_special.souvenir_names(frame, task) if kind == '纪念品'
                   else hotel_cards.card_names(frame, task, kind))
-        if not titles or len(titles) != 3:
-            return None
-        resolved = tuple(exact_item(kind, n) for n in titles)
-        if any(item is None for item in resolved):
-            return None
-        canonical = tuple(item.name for item in resolved)
-        return canonical if len(set(canonical)) == 3 else None
+        return hotel_cards.exact_names(kind, titles)
+
+    def _is_exact_group(kind, names):
+        return bool(names) and all(hotel_cards.exact_item(kind, name) is not None for name in names)
 
     def get_char_recog():
         nonlocal char_recog
@@ -553,10 +548,20 @@ def run_hotel(task, native, lease, journal, receipt=None):
         picked = run.sent & {'确认催化剂', '确认礼宾卡', '确认纪念品'}
         if not (shop or picked) or run.pending_card or run.provisional or raw != run.room or raw[0] >= raw[1]:
             return False
-        look = DoorEyes(lambda: frame, task, shop=supply_room())()
+        seen = run.room
+        onward = (run.room[0] + 1, run.room[1])
+
+        def is_ahead(f):
+            nonlocal seen
+            seen = hotel_door.counter(f, task)
+            return seen == onward
+
+        look = DoorEyes(lambda: frame, task, shop=supply_room(), ahead=is_ahead)()
+        if not look.here or look.next or seen != run.room:
+            return False
         # 门名压在任务栏上时提示和门都读不到。这间已经打完、等一会儿也没有别的页面，就去找门。
         done = shop or run.sent & {'旅馆战斗', '电话开启随机事件'}
-        return look.here and bool(look.doors or done and monotonic()-changed > QUIET_SECONDS)
+        return bool(look.doors or done and monotonic()-changed > QUIET_SECONDS)
 
     def shop_visible(frame):
         """这间是不是补给房。刚进门、门标和餐桌上的字都还没显示时返回 None。"""
@@ -968,6 +973,11 @@ def run_hotel(task, native, lease, journal, receipt=None):
 
     def stop_reason(frame, raw, tier, cards=None):
         if cards:
+            if tutorial := hotel_special.tutorial_stop(frame, task, cards=True):
+                modal = hotel_special.stop_reason(frame, task)
+                if modal == hotel_special.MODALS['住宿激励'] and claim_pending():
+                    modal = None
+                return modal if modal in hotel_special.MODALS.values() else tutorial
             return hotel_special.SOUVENIR_STOP if cards == '纪念品' else None
         if raw is not None and expected is not None and tier not in (None, expected):
             # 同房已核实 IV 时，贴门或背景图标干扰下 OCR 易漏掉细竖线 I 把 IV 误读成 V。
@@ -986,7 +996,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
         if action and action[0].startswith('选择') and action[0][2:] in hotel_cards.BUFF_KINDS:
             kind = action[0][2:]
             if '确认' + kind in run.sent:
-                names = hotel_cards.group_names(frame, task, kind)
+                _, names = hotel_cards.buff_group(frame, task, kind)
         # 房间已授权且错误难度已由 stop_reason 拦截，移动动作不因难度文字在 None/已授权间闪烁丢帧。
         moving = action in (NEXT_DOOR, SUPPLY) or bool(action and isinstance(action[1], str)
                                                        and action[1].startswith(('checkout_', 'reward_')))
@@ -1134,7 +1144,6 @@ def run_hotel(task, native, lease, journal, receipt=None):
             dialogue_same = dialogue_streak = 0
             room = run.room
             walked_in = bool(before)
-            pending_raw_names = None
             card_teleporting = card_left_todo = False
             wagon_entering = wagon_left_prompt = False
             entry_sent.clear()
@@ -1713,9 +1722,11 @@ def run_hotel(task, native, lease, journal, receipt=None):
             arranging = label.startswith(hotel_entry.NO_TEAM)
             renewing = label == '续订客房'
             roster_submitting = label == '选人登记入住'
-            group_names = hotel_cards.group_names(current, task, buff_kind) if buff_kind else None
+            exact_names, group_names = hotel_cards.buff_group(current, task, buff_kind)
             if (buff_kind and label.startswith('确认') and run.pending_names and group_names
-                    and run.pending_names != group_names):
+                    and run.pending_names != group_names
+                    and (exact_names is not None and _is_exact_group(buff_kind, run.pending_names)
+                         or HotelProgress._other_group(buff_kind, set(group_names), set(run.pending_names), True))):
                 previous = None  # 类型相同但牌面已变，不在新一组上补按旧的确认。
                 task.sleep(.12)
                 continue
@@ -1863,14 +1874,6 @@ def run_hotel(task, native, lease, journal, receipt=None):
                        f'已点击退房结算页退出，住宿激励已领取 {len(receipt.claimed)} 次，未重新挑战。')
                       + (receipt.short and receipt.short+'。'))
                 continue
-            def _raw_card_names(frame, kind):
-                titles = hotel_cards.card_names(frame, task, kind)
-                if (titles and len(titles) == 3
-                        and all(isinstance(s, str) and len(s.strip()) >= 2 for s in titles)
-                        and len({s.strip() for s in titles}) == 3):
-                    return tuple(s.strip() for s in titles)
-                return None
-
             if refresh_action:
                 dialogue_state = None
                 dialogue_same = dialogue_streak = 0
@@ -1888,7 +1891,6 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 if label.startswith('选择'):
                     run.pending_card = label[2:], target[0]
                     run.pending_names = group_names
-                    pending_raw_names = None if (not buff_kind or group_names) else _raw_card_names(current, buff_kind)
                     run.pending_choice = getattr(task, '_hotel_last_choice', None)
                     columns = (tuple(x for x, _ in hotel_special.SOUVENIR_CENTERS)
                                if label == '选择纪念品' else hotel_cards.CLICK_X)
@@ -1897,9 +1899,9 @@ def run_hotel(task, native, lease, journal, receipt=None):
                     confirming = label
                     if buff_kind:
                         confirmed_buff = buff_kind
-                        recorded = group_names or run.pending_names or _raw_card_names(current, buff_kind) or pending_raw_names
-                        run.buff_groups.setdefault(buff_kind, []).append(recorded)
-                    pending_raw_names = None
+                        exact_pending = run.pending_names if _is_exact_group(buff_kind, run.pending_names) else None
+                        run.buff_groups.setdefault(buff_kind, []).append(
+                            exact_names or exact_pending or group_names or run.pending_names)
                     # 只用已成功执行的选择，不用中间 OCR 过渡帧留下的候选。
                     task._hotel_last_choice = run.pending_choice
                     owned.update(run.pending_choice[2:] if run.pending_choice else ())

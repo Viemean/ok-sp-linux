@@ -5,11 +5,11 @@ Page 是合成结算页：按钮画真实样式的像素，文字按坐标交给
 """
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.daily_flow.modules import vine_skip
+from src.daily_flow.modules import vine, vine_skip
 
 
 def draw_button(frame, x, light):
@@ -344,6 +344,89 @@ class MultiItemExitTest(unittest.TestCase):
                 self.assertIsNone(Page(*words, **PAID).action())
         self.assertIsNone(Page(*row('30', '15', gap=200), **PAID).action())
         self.assertIsNone(Page(('3/2', 962, 601), SENTENCE, ('消耗:15', 1217, 932), **PAID).action())
+
+
+class ThreeButtonRepeatTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_vine_reward_shares import replay_win
+
+        self.page = replay_win()
+        self.task = SimpleNamespace(config={'领取次数': 0, '当前关为末关': True, '末关额外次数': 30,
+                                            '通关后进入下一关': False})
+
+    def result(self, point=(960, 988), *, repeat=True, skipped=False):
+        def hit(key, *box, threshold):
+            if key == 'again':
+                self.assertEqual((box, threshold), ((848, 948, 1090, 1025), .84))
+                return point
+
+        def text(frame, task, box):
+            return ''.join(self.page.read(frame, task, *box))
+
+        with patch.object(vine, '_text', new=text), patch.object(vine_skip, '_read', new=self.page.read):
+            return vine._result(self.page.base, self.task, hit, repeat=repeat, skipped=skipped)
+
+    def test_repeat_requires_verified_middle_button(self):
+        for point in ((960, 988), (900, 955), (1020, 1020)):
+            with self.subTest(point=point):
+                expected = dict(page='result', won=True, again=point, next=None, last=True, repeat=True)
+                self.assertEqual(self.result(point), expected)
+        for point in (None, (735, 989), (1216, 989), (899, 988), (1021, 988), (960, 954), (960, 1021)):
+            with self.subTest(point=point):
+                self.assertEqual(self.result(point), {'page': 'transition'})
+        self.assertEqual(self.result(skipped=True), {'page': 'transition'})
+
+    def test_advance_takes_priority_and_paid_exit_never_repeats(self):
+        self.task.config.update({'当前关为末关': False, '通关后进入下一关': True})
+        for repeat in (False, True):
+            state = self.result(repeat=repeat)
+            self.assertEqual((state['page'], state['click']), ('exit_win', (735, 989)))
+        self.task.config.update({'领取次数': 1, vine.PAID_ADVANCE_OPTION: True})
+        self.task.vine_paid_receipt = True
+        self.assertTrue(vine.continue_paid(self.task))
+        self.assertEqual(self.result(), {'page': 'transition'})
+
+    def campaign(self):
+        from tests.test_vine_reward_shares import Settlement
+
+        journal = SimpleNamespace(assert_clear=Mock(), has_pending=lambda: False, vine_shop_record_id=lambda: 'old',
+                                  archive_vine_shop_after_new_game=Mock(return_value=True))
+        script = ['hand', 'win_summary', self.page, 'blank', 'round', 'hand', 'win_summary', self.page]
+        return Settlement(journal, script, **{**self.task.config, '末关额外次数': 1})
+
+    def test_campaign_repeats_once_then_stops_without_claiming(self):
+        game = self.campaign().play()
+        self.assertEqual([key for key in game.keys if key != 'hand'],
+                         ['win_summary', 'result', 'round', 'win_summary'], game.result)
+        (x, y), = [point for key, point in game.points if key == 'activity_result']
+        self.assertTrue(900 <= x <= 1020 and 955 <= y <= 1020)
+        self.assertEqual([v for k, v in game.infos if k == '剩余重复次数'], [0])
+        game.journal.archive_vine_shop_after_new_game.assert_called_once_with('old')
+        self.assertEqual(game.claims, [])
+        self.assertIn('未领取', game.result)
+
+    def test_campaign_rechecks_repeat_limit_and_button_before_click(self):
+        from tests.test_vine_reward_shares import replay_win
+
+        for change, reason in (('limit', '设置已变更'), ('button', '结算按钮变化')):
+            with self.subTest(change=change):
+                game = self.campaign()
+                click = game.native.click_client
+
+                def before_click(key, point, guard):
+                    if key == 'activity_result':
+                        if change == 'limit':
+                            game.config['末关额外次数'] = 0
+                        else:
+                            game.hover = replay_win(labels=('跳过并退出', '领取奖励', '重新挑战'))
+                    click(key, point, guard)
+
+                game.native.click_client = before_click
+                game.play()
+                self.assertIn(reason, game.result)
+                self.assertNotIn('result', game.keys)
+                self.assertEqual(game.claims, [])
+                game.journal.archive_vine_shop_after_new_game.assert_not_called()
 
 
 class VineSkipTest(unittest.TestCase):

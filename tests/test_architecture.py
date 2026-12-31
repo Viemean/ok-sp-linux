@@ -43,8 +43,8 @@ def under(name, *roots):
 # 按职责而非包名分组：record_ui 是识别器，importer 是运行时适配器，不是 Qt 页面。
 PAGES += ('src.overview', 'src.daily_resume_dialog', 'src.daily_preset_dialog',
           'src.gacha.board', 'src.gacha.paint', 'src.gacha.poster', 'src.log_overlay', 'src.task_settings',
-          'src.harvest_overlay', 'src.harvest_map_view')
-DATA += ('src.gacha.names', 'src.gacha.sheets', 'src.gacha.records', 'src.gacha.stats')
+          'src.harvest_overlay', 'src.harvest_map_view', 'src.phone_page')
+DATA += ('src.gacha.names', 'src.gacha.sheets', 'src.gacha.records', 'src.gacha.stats', FLOW + '.plain')
 GACHA_READER = 'src.gacha.record_ui'
 GACHA_RUNTIME = 'src.gacha.importer'
 GACHA_RUNTIMES = (GACHA_RUNTIME, 'src.gacha.sdk_importer')

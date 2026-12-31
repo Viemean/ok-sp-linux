@@ -1,9 +1,13 @@
 """国服历练。独立入口按场数与总预算连续挑战，默认单场；一键日常不设场数，按预算、余额和预留逐场续战。"""
 from dataclasses import dataclass, field, replace
+from inspect import signature
+from contextlib import nullcontext
 from itertools import count
 import re
 from types import SimpleNamespace
+from unicodedata import normalize
 from src.daily_flow.reconnect import monotonic, recoveries, release_on_reconnect
+from src.daily_flow.window_retry import hard_stop
 from src.resolution import source_size, supported_size
 
 from src.daily_flow import reward_budget, turn_rate
@@ -56,6 +60,113 @@ NEAR_AIM_DIVISOR = 2        # 对准转向的起始除数（small 转幅的一�
 NEAR_JUMP_M = 3             # 相邻确认之间距离变化超过此值，视为读数跳变
 NEAR_REACQUIRE = (180, 140) # 同一目标须在上次确认位置附近（横、纵像素）
 NEAR_HANDOFF_CAP = 4        # 同一场近点交回转向的次数
+AIM_FINE_DISTANCE = 260.0  # 星芒离中线这么近时改走末段慢速，避免一次识别延迟冲过中线
+# 实测 60 单位/秒时每次只发 1 单位，游戏几乎不响应（12 秒仅移动约 6px）；
+# 末段最低使用已能稳定驱动视角的 120/秒，仍只有粗转的约四分之一速度。
+# 末段近距离收尾：实机 240/秒会让星芒在连续转动中丢检并冲过头，
+# 回到 180/秒；靠「速度 × 刹停滑行时间」提前停止来减少微调次数。
+AIM_FINE_SPEED = 180.0
+AIM_COAST_SECONDS = 0.15  # 实测松开后镜头仍沿同方向滑行约 0.15 秒的鼠标当量
+AIM_MID_DISTANCE = 90.0
+AIM_MID_SPEED = 180.0
+AIM_COARSE_SPEED = 500.0
+AIM_FINE_SECONDS = 12.0
+AIM_STOP_TOL = 10.0
+
+
+def _aim_stop_reached(after, sign, speed, tolerance):
+    """星芒对中时，预计松键滑行后已进入容差或越过中线就停止。
+
+    after = 星芒 x - 960；sign = 转动方向（+1 向右，星芒 x 变小）。
+    松键后镜头仍会在原方向滑行 speed * AIM_COAST_SECONDS 的鼠标当量，
+    所以要在到达中线前提前松开，避免每次都冲过头反复微调。
+    """
+    coast = max(0.0, float(speed)) * AIM_COAST_SECONDS
+    predicted = after - sign * coast
+    return abs(predicted) <= tolerance or predicted * sign < 0
+
+
+def _can_aim_sweep(native):
+    """是否可用平滑连续对中；有同名方法不代表当前模式可用（如后台 LiveInput）。
+
+    驱动可用显式 `training_aim_sweep_available()` 声明当前能力；旧驱动/测试替身
+    没有这个查询时仍按是否提供 `training_aim_sweep` 判断。不可用时走既有
+    `training_turn` 逐步退化，不能把后台模式误当可用后在中途抛错。
+    """
+    if not callable(getattr(native, 'training_aim_sweep', None)):
+        return False
+    available = getattr(native, 'training_aim_sweep_available', None)
+    return bool(available()) if callable(available) else True
+
+
+def _require_foreground_training(native):
+    """后台 PostMessage 驱动的普通点按不走前台物理保护；星芒接近只允许前台驱动。"""
+    if getattr(native, 'is_background', False) is True:
+        raise RuntimeError('后台输入模式不支持自动历练，未发送输入')
+
+
+def _walk_reward_ui(frame, features):
+    """冲刺途中只看领奖提示或单倍/双倍面板的模板特征，不做 OCR、不读精力、不决定领取。
+
+    返回 'reward_prompt'、'reward_panel' 或 None。只用于提前松手；松手后的完整
+    sample(True) 仍要按原流程识别页面、读数并核验奖励，不能拿这里的粗判去提交。
+    """
+    def mark(name, x, y, r, b, threshold=.90):
+        return unique_hit(frame, features, Feature('sp_auto_training_'+name,
+                                                   (x/1920, y/1080, r/1920, b/1080)),
+                          threshold)
+
+    def plain_key():
+        return (features.feature_exists('sp_auto_training_reward_f')
+                and prompt_key(frame, features.feature_dict['sp_auto_training_reward_f'].mat))
+
+    # 与 recognize 的 reward_prompt 分支同源，优先用便宜的键帽内芯判断；模板命中也算。
+    plain = plain_key()
+    if plain:
+        key = True
+    else:
+        key = bool(mark('interact', 896, 504, 986, 628, .81)
+                   or mark('reward_f', 896, 504, 986, 628, .85))
+    if key:
+        take = mark('take', 1021, 505, 1223, 630, .84)
+        if (not take and plain and features.feature_exists('sp_auto_training_take')):
+            take = take_label(frame, features.feature_dict['sp_auto_training_take'].mat)
+        if take:
+            return 'reward_prompt'
+    # 领奖面板的 payout 标题区域独立于大世界；命中即先停，具体单/双倍由停稳后的完整识别决定。
+    if mark('payout', 438, 246, 701, 351):
+        return 'reward_panel'
+    return None
+
+
+def _walk_world_hud(frame, features):
+    """冲刺途中看见完整的大世界 HUD 时，星芒候选才可信。
+
+    提示或面板可以先于大世界 HUD 消失，因此 ``walk_probe`` 必须先确认
+    领奖 UI；这里只约束星芒候选。HUD 不明时按无星芒处理，交给
+    ``should_release`` 提前松键，再由现有的有限新帧完整识别去确认。
+    """
+    def hit(name, x, y, r, b, threshold):
+        return unique_hit(frame, features, Feature('sp_auto_'+name,
+                                                   (x/1920, y/1080, r/1920, b/1080)),
+                          threshold)
+
+    corner = hit('hud_alt', 1780, 77, 1895, 135, .81) or hit('hud_esc', 1780, 77, 1895, 135, .81)
+    on_foot = hit('hud_h', 310, 25, 365, 88, .84)
+    if not on_foot and features.feature_exists('sp_auto_hud_h'):
+        on_foot = key_inside(frame, features.feature_dict['sp_auto_hud_h'].mat)
+    return bool(corner and on_foot)
+
+
+def _walk_probe_result(frame, features):
+    """单帧冲刺观察的结果：先看明确的领奖 UI，再只接受 HUD 确认过的星芒候选。"""
+    ui = _walk_reward_ui(frame, features)
+    if ui is not None:
+        return ui, None
+    if not _walk_world_hud(frame, features):
+        return None, None
+    from src.daily_flow.modules.training_reward_star import daily_star_point
+    return None, daily_star_point(frame)
 
 
 def regenerated(before, now):
@@ -435,12 +546,32 @@ def locked_detail(frame, hit):
     return ((r > 148) & (r-g > 78) & (r-b > 75)).sum() >= 120
 
 
+_DIFFICULTY_SEP = re.compile(r'[·・•∙.。．\s]+')
+_PAYOUT_SPECK = r'[^\dA-Za-z\u4e00-\u9fff+*/×✕✖−-]'
+_PAYOUT_PATTERNS = {
+    30: re.compile(rf'^(?:消耗|耗)?{_PAYOUT_SPECK}{{0,2}}[x×✕✖]30{_PAYOUT_SPECK}{{0,1}}获取奖励{_PAYOUT_SPECK}{{0,1}}$'),
+    60: re.compile(rf'^(?:消耗|耗)?{_PAYOUT_SPECK}{{0,2}}[x×✕✖]60{_PAYOUT_SPECK}{{0,1}}获取2倍奖励{_PAYOUT_SPECK}{{0,1}}$'),
+}
+
+
+def _ordered_text(words):
+    items = sorted(words or (), key=lambda w: getattr(w, 'x', 0))
+    return normalize('NFKC', ''.join(w.text for w in items if w.text))
+
+
+def _payout_line(words, fee):
+    pattern = _PAYOUT_PATTERNS.get(fee)
+    return bool(pattern and pattern.fullmatch(re.sub(r'\s+', '', _ordered_text(words)).lower()))
+
+
 def _difficulty(frame, task, hit, target, enter):
     from src.daily_flow.modules.training_level import read_levels, level_point
+    def norm(value):
+        return _DIFFICULTY_SEP.sub('', normalize('NFKC', value))
     def text(box):
-        return ''.join(w.text for w in _read(task, frame, box)).replace(' ', '')
+        return _DIFFICULTY_SEP.sub('', _ordered_text(_read(task, frame, box)))
     def title(level):
-        return target+'·'+'一二三四五六'[level-1]+'阶'
+        return norm(target + '·' + '一二三四五六'[level-1] + '阶')
     def named(level):
         y = level_point(level)[1]
         return text((97, y-24, 292, y+24)) == title(level)
@@ -452,7 +583,7 @@ def _difficulty(frame, task, hit, target, enter):
         return Scene()
     if (selected > highest) != (enter is None):
         return Scene()
-    if text((97,37,292,98)) != target or text((1432,88,1720,157)) != title(selected):
+    if text((97,37,292,98)) != norm(target) or text((1432,88,1720,157)) != title(selected):
         return Scene()
     energy, cap = _balance(task,frame,1623)
     if selected != highest:
@@ -517,6 +648,55 @@ def _same_view(before, after):
         and max(abs(a-b) for a,b in zip(before.point,after.point)) <= 4)
 
 
+def _double_badge_visible(frame, task, features=None) -> bool:
+    if frame is None or getattr(frame, 'ndim', 0) != 3 or frame.shape[:2] != (1080, 1920):
+        return False
+    import cv2
+    # 覆盖双排 (y=410..492)、单排 (y=494..576) 及少掉落居中排布 (x=360..1560)。
+    band = frame[380:590, 360:1560, :3]
+    fs = features or getattr(getattr(task, 'executor', None), 'feature_set', None)
+    if fs is not None and fs.feature_exists('sp_auto_training_double'):
+        tmpl = fs.feature_dict['sp_auto_training_double'].mat
+        if tmpl is not None and tmpl.shape[0] >= 28 and tmpl.shape[1] >= 48:
+            # 模板底部 y>=28 混入了实战锻炼某道具的金角；只裁纯橙色「双倍」角标区在整行居中搜索。
+            badge = tmpl[7:28, 5:48, :3]
+            scores = cv2.matchTemplate(band, badge, cv2.TM_CCOEFF_NORMED)
+            _, top, _, at = cv2.minMaxLoc(scores)
+            if top >= .78:
+                patch = band[at[1]:at[1]+badge.shape[0], at[0]:at[0]+badge.shape[1]]
+                b, g, r = patch[:, :, 0].astype(int), patch[:, :, 1].astype(int), patch[:, :, 2].astype(int)
+                if ((r > 165) & (g > 55) & (g < 175) & (b < 85)).mean() >= .22:
+                    return True
+    if callable(getattr(task, 'ocr', None)):
+        b, g, r = band[:, :, 0].astype(int), band[:, :, 1].astype(int), band[:, :, 2].astype(int)
+        orange = ((r > 165) & (g > 55) & (g < 175) & (b < 85)).astype('uint8')
+        if int(orange.sum()) >= 150:
+            count, _, stats, _ = cv2.connectedComponentsWithStats(orange, connectivity=8)
+            candidates = sorted(
+                (
+                    (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
+                     int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]),
+                     int(stats[i, cv2.CC_STAT_AREA]))
+                    for i in range(1, count)
+                    if stats[i, cv2.CC_STAT_WIDTH] >= 20 and stats[i, cv2.CC_STAT_HEIGHT] >= 10
+                    and stats[i, cv2.CC_STAT_AREA] >= 120
+                ),
+                key=lambda item: item[0],
+            )[:3]
+            for x, y, w, h, _area in candidates:
+                try:
+                    words = read_region_words(
+                        frame, task,
+                        max(360, 360 + x - 8), max(380, 380 + y - 6),
+                        min(1560, 360 + x + w + 8), min(590, 380 + y + h + 6),
+                    )
+                except (RuntimeError, AttributeError):
+                    continue
+                if '双倍' in ''.join(words):
+                    return True
+    return False
+
+
 def _retry_cta(frame, task):
     # 已由调用方确认「历练成功／获得／退出历练」；OCR只扫右侧按钮和其费用行。
     if frame[978:1005, 1092:1133, :3].mean() < 140:
@@ -531,8 +711,28 @@ def _retry_cta(frame, task):
     return None, None
 
 
+HALF_PROMPT = '看到了开启历练，没认出交互键', '看到了交互键，没认出开启历练'     # 已经走到门口，只是有一样没认准
+
+
 def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None, marker_evidence=None, near_hint=None, glow=None, bright_key=None, plain_key=None,
-              shape=None, landing=False):
+              shape=None, landing=False, prefer_result=False, features=None, walking=False):
+    def pressable():
+        return (hit('training_interact', 896,504,986,628,.81) or hit('training_reward_f',896,504,986,628,.85)
+                or plain_key is not None and plain_key())
+
+    if walking:
+        # 按住键走的时候只等「开启历练」或「领取」。提示走过去只露面约 0.7 秒，而非 1080p 的窗口里，画面上没有的图标
+        # 要换几种大小各找一遍，像平时那样全找一眼要零点三秒，会错过或停得太晚。入口的名字在起步前已经认过。
+        # 左上角按键不在了，就是换了画面。
+        on_foot = lambda: hit('hud_h',310,25,365,88,.84) or bright_key is not None and bright_key()
+        if in_run:
+            if pressable() and hit('training_take', 1021,505,1223,630,.84):
+                return Scene('reward_prompt')
+            corner = hit('hud_alt',1780,77,1895,135,.81) or hit('hud_esc',1780,77,1895,135,.81)
+            return Scene('reward_world') if corner and on_foot() else Scene()
+        if hit('training_start', 1021,505,1223,630,.86):
+            return Scene('open_prompt') if pressable() else Scene(detail=HALF_PROMPT[0])
+        return Scene('gate_walk') if on_foot() else Scene()
     if training_targets.indirect(hit):
         raise TargetUnavailable('没有副本直达按钮，未前往或追踪')
     if not in_run and (percent := loading_percent(frame, task)):
@@ -542,40 +742,84 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
         return hit('training_'+name, x, y, r, b, threshold)
 
     def result_text(text, box):
-        if source_size() != (1280, 720):
+        if frame is None or not callable(getattr(task, 'ocr', None)):
             return None
-        words = _read(task, frame, box)
-        if len(words) == 1 and words[0].text == text:
-            return round(words[0].x*1920), round(words[0].y*1080)
+        items = [(w, re.sub(r'\s+', '', normalize('NFKC', w.text or ''))) for w in _read(task, frame, box) or ()]
+        items = [(w, part) for w, part in items if part]
+        if not items:
+            return None
+        items.sort(key=lambda pair: getattr(pair[0], 'x', 0))
+        if len(items) > 1:
+            ys = [w.y * 1080 for w, _ in items if hasattr(w, 'y')]
+            if len(ys) > 1 and max(ys) - min(ys) > 20:
+                return None
+        if ''.join(part for _, part in items) != text:
+            return None
+        if not all(hasattr(w, 'x') and hasattr(w, 'y') for w, _ in items):
+            return None
+        xs = [w.x * 1920 for w, _ in items]
+        ys = [w.y * 1080 for w, _ in items]
+        point = round((min(xs) + max(xs)) / 2), round(sum(ys) / len(ys))
+        x, y, r, b = box
+        return point if x <= point[0] <= r and y <= point[1] <= b else None
 
     unknown = Scene()
     if target not in TARGETS:
         return unknown
-    # 720p 放大后字形会变。标题只读到「获得」上方，退出位置取实读文字中心。
-    if mark('done', 838,185,1090,296,.84) or result_text('历练成功', (850,206,1070,268)):
-        leave = mark('exit', 601,936,809,1037,.83) or result_text('退出历练', (601,936,809,1037))
-        if leave and (mark('got', 895,253,1033,333) or result_text('获得', (895,253,1033,333))):
+
+    def result_scene(done_mark=None, leave_mark=None, got_mark=None):
+        # 任意分辨率缩放后字形都可能掉分。标题只读到「获得」上方，退出位置取 1920×1080 基准坐标中心。
+        if not (done_mark or result_text('历练成功', (850,206,1070,268))):
+            return None
+        leave = leave_mark or mark('exit', 601,936,809,1037,.83) or result_text('退出历练', (601,936,809,1037))
+        if leave and (got_mark or mark('got', 895,253,1033,333) or result_text('获得', (895,253,1033,333))):
             # 只找首件物品的角标。两种排布同时命中时不能确认倍率。
             two_rows = mark('double', 575,410,687,492,.84)
             one_row = mark('double', 575,494,687,576,.84)
             if two_rows and one_row:
                 return unknown
-            retry_point, label_cost = _retry_cta(frame, task) if in_run else (None, None)
-            return Scene('result', leave, double_badge=bool(two_rows or one_row),
+            double_badge = bool(two_rows or one_row) or _double_badge_visible(frame, task, features)
+            retry_point, label_cost = _retry_cta(frame, task) if in_run and frame is not None else (None, None)
+            return Scene('result', leave, double_badge=double_badge,
                          retry_point=retry_point, retry_label_cost=label_cost)
         return unknown
+
+    if done_mark := mark('done', 838,185,1090,296,.84):
+        return result_scene(done_mark)
+    result_checked = False
+    if prefer_result or source_size() == (1280, 720):
+        result_checked = True
+        if (scene := result_scene()) is not None:
+            return scene
+    elif (leave_mark := mark('exit', 601,936,809,1037,.83)) or (got_mark := mark('got', 895,253,1033,333)):
+        result_checked = True
+        if (scene := result_scene(leave_mark=leave_mark, got_mark=None if leave_mark else got_mark)) is not None:
+            return scene
     if mark('payout', 438,246,701,351):
-        confirm = mark('confirm', 1040,711,1223,813,.83)
-        if not (confirm and mark('confirm_text', 513,337,1039,415)
-                and mark('x1', 673,439,963,521,.85) and mark('x2', 669,567,1004,669,.85)):
-            return unknown
-        texts = [tuple(w.text.lower() for w in _read(task, frame, roi))
-                 for roi in ((761,451,941,508),(763,585,1013,640))]
-        if texts != [('x30获取奖励',),('x60获取2倍奖励',)]:
-            return unknown
+        confirm = mark('confirm', 1040,711,1223,813,.83) or result_text('领取奖励', (1040,711,1223,813))
+        if not confirm or frame[746:780, 1028:1070, :3].mean() < 165:
+            return Scene(detail='未确认可用的领取奖励按钮')
+        if not (mark('confirm_text', 513,337,1039,415)
+                or result_text('可消耗精力领取对应奖励,请确认是否领取', (513,337,1039,415))):
+            return Scene(detail='未确认消耗精力的领奖说明')
+
+        def price(fee):
+            # 字形变化时分开核对图标两侧，避免精力图标被读成正文。仍须逐行核对费用。
+            if fee == 30:
+                row = mark('x1', 673,439,963,521,.85)
+                box = (761,451,941,508)
+            else:
+                row = mark('x2', 669,567,1004,669,.85)
+                box = (763,585,1013,640)
+            if not row and not result_text('消耗', (689,box[1],748,box[3])):
+                return False
+            return _payout_line(_read(task, frame, box), fee)
+
+        if not price(30):
+            return Scene(detail='未确认单倍消耗30精力')
         energy, cap = _balance(task, frame, 1742)
-        if energy is None or frame[746:780, 1028:1070, :3].mean() < 165:
-            return unknown
+        if energy is None:
+            return Scene(detail='未读清领奖页右上角精力')
         def radio(key, y):
             return mark(key, 1284,y-26,1345,y+26,.91)
         one, two = radio('selected',477), radio('selected',611)
@@ -585,17 +829,21 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
         # 模板之外核对圆心亮点。切换动画中两行同时亮或都暗时不给出确认目标。
         def dots(y):
             return (frame[y-5:y+6, 1309:1320, :3].min(axis=2) > 93).sum()
-        if one and not two and empty2 and not empty1 and dots(477) >= 45 and dots(611) < 10:
-            return Scene('single', confirm, energy, alternate=empty2, energy_cap=cap)
+        # 1 倍领奖仅要求核实 x30 行与单倍选中态；双倍行未核实时不提供 alternate，禁止切到双倍。
+        if one and not two and not empty1 and dots(477) >= 45 and dots(611) < 10:
+            alternate = empty2 if empty2 and price(60) else None
+            return Scene('single', confirm, energy, alternate=alternate, energy_cap=cap,
+                         detail='未确认双倍消耗60精力' if empty2 and not alternate else '')
         if two and not one and empty1 and not empty2 and dots(611) >= 45 and dots(477) < 10:
-            return Scene('double', confirm, energy, alternate=empty1, energy_cap=cap)
-        return unknown
+            if price(60):
+                return Scene('double', confirm, energy, alternate=empty1, energy_cap=cap)
+            return Scene(detail='未确认双倍消耗60精力')
+        return Scene(detail='未确认领奖倍率选中状态')
 
     if hit('combat_clock',870,140,999,214,.74):
         # 计时器仍在而目标或右侧 HUD 暂时漏检，不接管交互。
         return Scene('battle') if combat.training_visible(frame, hit) else unknown
-    key = (mark('interact', 896,504,986,628,.81) or mark('reward_f',896,504,986,628,.85)
-           or plain_key is not None and plain_key())
+    key = pressable()
     if key and mark('take', 1021,505,1223,630,.84):
         return Scene('reward_prompt')
     if in_run:
@@ -624,9 +872,11 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
                 pass  # 无距离读数时仍复核标记，不将未知判定为近点。
         if view.reward_distance is not None and view.reward_distance > 5 and watching(frame):
             return unknown
+        if view.page == 'unknown' and not result_checked:
+            return result_scene() or unknown
         return view
     if mark('start', 1021,505,1223,630,.86):
-        return Scene('open_prompt') if key else Scene(detail='看到了开启历练，没认出交互键')
+        return Scene('open_prompt') if key else Scene(detail=HALF_PROMPT[0])
     fee = mark('fee',1553,877,1808,964)
     enter = mark('enter',1525,950,1817,1035,.83)
     if fee or (enter and _entry_fee_ocr(frame, task)):
@@ -634,8 +884,13 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
     if locked_detail(frame, hit):
         return _difficulty(frame,task,hit,target,None)
     if key:
-        return Scene(detail='看到了交互键，没认出开启历练')
-    return training_targets.recognize(frame, task, hit, target, bright_key=bright_key, landing=landing)
+        return Scene(detail=HALF_PROMPT[1])
+    view = training_targets.recognize(frame, task, hit, target, bright_key=bright_key, landing=landing)
+    if view.page == 'unknown' and not result_checked:
+        scene = result_scene()
+        if scene is not None:
+            return scene
+    return view
 
 
 def wait_for_clock(hit):
@@ -669,11 +924,13 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
 
 
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
-            direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
+            direct_only=False, prepare=None, turn_probe=None, measure_turn=None, walk_probe=None, expected_energy=None, from_restart=False,
             retry_next=False, reserve=0, on_entry=None, remaining_authorization=None, auto_rate=False, single_only=False,
             charge_limit=None, reentered=False):
     if target not in TARGETS:
         raise RuntimeError('未选择可执行的历练目标')
+    if auto_rate:
+        _require_foreground_training(native)
     if receipt is None:
         receipt = TrainingReceipt()
     if receipt.submitted:
@@ -681,12 +938,21 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     picked = [False]
     raw_sample = sample
     landing = False
+    try:
+        supported = set(signature(raw_sample).parameters)
+    except (TypeError, ValueError):
+        supported = set()
 
-    def sample(reward=False):
+    def sample(reward=False, *, prefer_result=False, walking=False):
         try:
+            kwargs = {}
             if landing:
-                return raw_sample(reward, landing=True)
-            return raw_sample(reward)
+                kwargs['landing'] = True
+            if prefer_result and 'prefer_result' in supported:
+                kwargs['prefer_result'] = True
+            if walking and 'walking' in supported:
+                kwargs['walking'] = True
+            return raw_sample(reward, **kwargs) if kwargs else raw_sample(reward)
         except TargetUnavailable as error:
             if picked[0]:
                 raise
@@ -706,15 +972,16 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     search = SearchBudget()  # 本场战后补找共用；下一场重新调用 execute 时重算
     near = NearBudget()  # 本场近点对齐共用；重入近点不重置，下一场重算
 
-    def wait(accepted, timeout=10, *, allow_final_step=False, search_fallback=False, search_edge=None, allow_unread_search=False,
+    def wait(accepted, timeout=10, *, choose_route=False, allow_final_step=False, search_fallback=False, search_edge=None, allow_unread_search=False,
              retry_prompt=False, reason='未确认历练下一步，停止操作'):
         loader = Loading(task, monotonic)
         until = monotonic()+timeout
         last, seen = None, recoveries()
+        waited_for_star = False
         stable_world = stable_prompt = False
         while loader.now() < until:
             guard()
-            view = sample(reward)
+            view = sample(reward, prefer_result=accepted == {'result'})
             if loader.wait(view.detail if view.page == 'loading' else None):
                 last = None
                 retry_prompt = False
@@ -733,6 +1000,19 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 if limit == 60 and not view.double_badge:
                     view = Scene()
             if view.page in accepted and _same_view(last, view):
+                if choose_route and view.page != 'reward_prompt' and view.reward_star_checked:
+                    # 星芒坐标不参与页面判等。只有连续两帧的同一位置才交给星芒对中。
+                    first, second = last.reward_star, view.reward_star
+                    if not first or not second or max(abs(a-b) for a,b in zip(first, second)) > 24:
+                        if not waited_for_star:
+                            # 战后 HUD 可能先于领奖特效出现。只等一次，随后从新帧重新确认。
+                            waited_for_star = True
+                            task.info_set('历练选路', '原地等待星芒加载 0.35 秒')
+                            task.sleep(.35)
+                            last = None
+                            continue
+                        task.info_set('历练选路', f'星芒两帧未确认，前帧={first}，当前={second}')
+                        view = replace(view, reward_star=None)
                 if view.energy is not None:
                     if receipt.energy_cap is not None and receipt.energy_cap != view.energy_cap:
                         raise TrainingSkip('精力上限前后不一致，已停止历练')
@@ -749,6 +1029,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                                                          or last.page in accepted):
             # 未读清，或指引只出现一帧（如转向后由屏边变为画内）：仅交给原地重读，不授权输入。
             return Scene()
+        if last and last.page == 'unknown' and last.detail and accepted <= {'single', 'double'}:
+            reason += f'（{last.detail}）'
         if not receipt.entered and last and accepted.intersection({'travel', 'list', 'gate_walk', 'open_prompt'}):
             detail = last.detail
             if last.page in accepted:
@@ -780,7 +1062,17 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         if before is not None and (energy < before if all_energy else not regenerated(before, energy)):
             return f'精力读数对不上，上一页 {before}，现在 {energy}，{action}'
 
+    player = None
+
+    def check_player():
+        if player is not None and (player.movement_pressed or player.touched):
+            message = ('领奖接近中检测到玩家手动方向键，已停止整轮' if player.movement_pressed
+                       else '检测到手动操作键盘或鼠标')
+            task.info_set('历练星芒', message)
+            raise hard_stop(message)
+
     def check_budget():
+        check_player()
         guard()
         if not can_pay():
             raise RuntimeError('未授权消耗精力或领取倍率变化，已停止')
@@ -813,10 +1105,10 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         check()
         journal.assert_clear()
         seen = recoveries()
-        fresh = sample(reward)
+        fresh = sample(reward, prefer_result=view.page == 'result')
         if view.page == fresh.page == 'result':
             fresh = replace(fresh, retry_point=None, retry_label_cost=None)
-        if not _same_view(view, fresh) or (view.page == 'open_prompt' and seen != recoveries()):
+        if not _same_view(view, fresh) or (view.page in ('open_prompt', 'reward_prompt') and seen != recoveries()):
             raise RuntimeError('历练目标已变化，未发送')
         view = fresh
         if view.page == 'scroll':
@@ -826,6 +1118,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             task.sleep(.40)
         elif view.page in ('single', 'double'):
             y = 477 if limit == 30 else 611
+            if not view.alternate and view.detail:
+                raise RuntimeError(f'未确认历练下一步，停止操作（{view.detail}）')
             if not view.alternate or not (1284 <= view.alternate[0] <= 1345 and abs(view.alternate[1]-y) <= 12):
                 raise RuntimeError('未确认目标倍率的未选中圆点')
             native.click_client('training_'+view.page, view.alternate, check)
@@ -1181,6 +1475,27 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                            f'左={near.steps["a"]}/5，右={near.steps["d"]}/5，向前={near.advances}/36，'
                            f'跨过={near.crossings}，对准转向={near.aims}/{NEAR_AIM_CAP}，进入近点={near.entries} 次，交回转向={near.handoffs} 次；未领奖')
 
+    def settled(page, check, reason):
+        """松键后人还会往前滑将近一秒，停稳再看。走过头或贴得太近时提示会消失，往回退到看见为止，只退一次。
+
+        只有还看得出站在入口前或战后的大世界里才退。加载、战斗、菜单和认不出的画面都不按键，退到一半变了就马上松手。"""
+        def still_here(view):
+            return (view.page.startswith('reward_') if reward
+                    else view.page in ('gate_walk', 'world') or view.detail in (training_targets.NO_NAME, *HALF_PROMPT))
+
+        def back():
+            view = sample(reward, walking=True)
+            return view.page == page or not still_here(view)
+
+        for _ in range(10):     # 等的时候没按着键，F10、遮挡和接管照样马上停
+            check()
+            task.sleep(.08)
+        view = sample(reward)
+        if view.page != page and still_here(view):
+            task.info_set('历练导航', '走过了一点，往回退到能按 F 的地方')
+            native.activity_keys(('s',), 1.2, check, release_when=back)
+        return wait({page}, 3, reason=reason)
+
     def approach_gate(view):
         """与战后宝箱共用持键和松键流程。看到开启提示就松键，入场前再复核。"""
         if view.page != 'gate_walk':
@@ -1197,7 +1512,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     return marker_walk.stop('到达前进时限')
                 guard()
                 journal.assert_clear()
-                last = sample(False)
+                last = sample(False, walking=walking)
                 if last.page == 'open_prompt':
                     return marker_walk.Intent(marker_walk.ARRIVED, '已看到开启历练提示')
                 if last.page != 'gate_walk' or (not walking and not _same_view(view, last)):
@@ -1208,14 +1523,14 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 return marker_walk.Intent(marker_walk.WALK, '走向历练入口', seconds=remaining)
 
             end = marker_walk.follow(native, look, guard, turn=None, steer=None)
-            if end.action == marker_walk.ARRIVED:
-                return wait({'open_prompt'}, 3, reason=reason)
+            if end.action == marker_walk.ARRIVED or last.detail in HALF_PROMPT:
+                return settled('open_prompt', guard, reason)
             if last.page not in ('gate_walk', 'world', 'unknown'):
                 raise RuntimeError('接近目标时页面变化，停止移动')
             if started is not None:
                 remaining -= monotonic() - started
             if remaining <= 0:
-                return wait({'open_prompt'}, 3, reason=reason)
+                return settled('open_prompt', guard, reason)
             view = wait({'gate_walk', 'open_prompt'}, 3, reason=reason)
             if view.page == 'open_prompt':
                 return view
@@ -1476,44 +1791,67 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('连续挑战未回到本副本入口，不重新传送或接管战斗')
     if view.page in ('prep', 'scroll', 'list'):
         check_shared(view.energy)
-    if view.page == 'prep':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未切换历练分类'), LimitReached)
-        if reason := unpaid(baseline, '未切换历练分类'):
-            return skip(reason)
-        send(view, True)
-        view = wait({'list','scroll'})
-        if view.energy is None or (view.energy < baseline if all_energy else not regenerated(baseline, view.energy)):
-            return skip('切换历练分类时精力读数变化，未前往')
-        baseline = view.energy
-    if view.page == 'scroll':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未翻动列表'), LimitReached)
-        if reason := unpaid(baseline, '未翻动列表'):
-            return skip(reason)
-        send(view, True)
-        view = wait({'list'}, 4, reason='下翻一次后未确认副本按钮')
-        if view.energy is None or (view.energy < baseline if all_energy else not regenerated(baseline, view.energy)):
-            return skip('翻页时精力读数变化，未前往')
-        baseline = view.energy
-    if view.page == 'list':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未从历练列表出发'), LimitReached)
-        if reason := unpaid(baseline, '未从历练列表出发'):
-            return skip(reason)
-        send(view, True)
-        picked[0] = True  # 已核对本项副本卡片并点击；此后到确认快速移动前的不可直达提示属于本项
-        if direct_only:
-            view = wait({'travel'}, reason='未确认所选历练支持直接快速移动，未执行跑图或追踪')
-        else:
-            view = wait({'travel','open_prompt','difficulty','enter'})
-        picked[0] = False
+
+    def travel_to_target(*, returning=False):
+        """进场和战后共用同一副本的分类、翻页、卡片和快速移动。落地后由调用处决定下一步。"""
+        nonlocal view, baseline
+        # 回传沿用同一场的入场基线，路线上的每一页都用刚刚核实的读数。
+        route_energy = view.energy if returning else baseline
+        if returning:
+            check_shared(route_energy)
+
+        def blocked(action):
+            if reason := unpaid(route_energy, action):
+                return skip(reason)
+            if below_reserve(route_energy):
+                return skip(reserve_reason(route_energy, action), LimitReached)
+
+        def reread():
+            nonlocal route_energy, baseline
+            now = view.energy
+            if now is None or (now < route_energy if all_energy else not regenerated(route_energy, now)):
+                return False
+            if returning and not all_energy and not regenerated(baseline, now):
+                return False  # 固定倍率也不能借连续多次自然恢复放宽原场基线。
+            route_energy = now
+            if not returning:
+                baseline = now
+            return True
+
+        if view.page == 'prep':
+            if reason := blocked('未切换历练分类'):
+                return reason
+            send(view, True)
+            view = wait({'list','scroll'})
+            if not reread():
+                return skip('切换历练分类时精力读数变化，未前往')
+        if view.page == 'scroll':
+            if reason := blocked('未翻动列表'):
+                return reason
+            send(view, True)
+            view = wait({'list'}, 4, reason='下翻一次后未确认副本按钮')
+            if not reread():
+                return skip('翻页时精力读数变化，未前往')
+        if view.page == 'list':
+            if reason := blocked('未从历练列表出发'):
+                return reason
+            send(view, True)
+            picked[0] = not returning  # 战后无法直达也不能当成未入场的副本跳过
+            if direct_only or returning:
+                view = wait({'travel'}, reason='未确认所选历练支持直接快速移动，未执行跑图或追踪')
+            else:
+                view = wait({'travel','open_prompt','difficulty','enter'})
+            picked[0] = False
+        if view.page == 'travel':
+            if not can_pay():
+                return '未授权精力，未确认快速移动'
+            send(view, True)
+
+    if reason := travel_to_target():
+        return reason
     travelled = view.page == 'travel'
     if travelled:
-        if not can_pay():
-            return '未授权精力，未确认快速移动'
-        send(view, True)
-        # 仅在已复核目标并实际点击直达后，允许行装副本凭落地 HUD 朝门前进。
+        # travel_to_target 已核实并发送本次直达；仅进场时采用行装落地引导。
         landing = training_targets.category(target) == '行装整顿'
         task.info_set('历练导航', f'等待传送，查找「{target}」入口')
         view = wait({'gate_walk','open_prompt','difficulty','enter','battle'}, 32,
@@ -1578,30 +1916,445 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         return '无入场前精力基线或未授权，战斗已停止，未领取或放弃奖励'
     reward = True
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
-    view = wait(reward_routes | search_pages, 14,
+    search_missed = False
+
+    def star_reward(initial):
+        """一键日常战后：认领奖点、只用既有 training_turn 对中、一次长按冲刺。
+
+        只允许用实际认出的蓝白领奖点对中。宝箱图标只用于白光未入画时的单向引路，
+        绝不能替代领奖点作为对中坐标，也不能触发冲刺或按 F。
+        不发送右键拖动，不改独立历练入口。所有实际领奖仍由外层原有精力
+        读数、ActionPlan、回执与结果核验完成。
+        """
+        nonlocal search_missed
+        from time import monotonic as clock
+        center_tol = 24        # 1920宽客户区中线±24px（约1.25%）；不在容差内绝不接近或连点F
+        turn_cap = 20          # 每次转向后都重新观察领奖点；不对同一帧重复发键
+        walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
+        f_period = .10         # 最小点按间隔；每次按键前后都核对新画面
+        walk_tol = center_tol * 2  # 冲刺时星芒可轻微晃动；明显偏离说明已不再对准
+        current = initial
+        saw_star = initial.reward_star is not None
+        turns = 0
+        attempts = 0
+        guide_turns = 0
+        guide_attempts = 0
+        guide_sweeps = 0
+        guide_deadline = None
+        guide_direction = None
+        crossings = 0
+        sidestepped = False
+        field_pages = {'reward_world', 'reward_walk', 'reward_adjacent'}
+        interaction = {'reward_prompt', 'single', 'double', 'result'}
+
+        def clear_view(view):
+            """两次近中线过冲后，仅在停稳并复认同一个目标时向左让位一次。"""
+            epoch = recoveries()
+            original = view.reward_star
+            for _ in range(2):
+                task.sleep(.12)
+                check_budget()
+                view = sample(True)
+                if epoch != recoveries():
+                    raise hard_stop('对中复核期间发生重连，未向领奖点前进')
+                if view.page in interaction:
+                    return view
+                star = view.reward_star
+                if (view.page not in field_pages or not view.reward_star_checked or not star
+                        or view.reward_edge is not None or view.reward_recovered
+                        or max(abs(a-b) for a, b in zip(original, star)) > center_tol):
+                    raise hard_stop('领奖点对中后位置不稳定，未前进或按 F，请人工核对')
+            if abs(star[0] - 960) <= center_tol:
+                return view
+            journal.assert_clear()
+            check_budget()
+            task.info_set('历练星芒', f'连续越过中线 {crossings} 次，停稳 x={star[0]:.0f}，自动左移 A 0.12 秒')
+            native.activity_keys(('a',), .12, check_budget)
+            task.sleep(.25)
+            check_budget()
+            fresh = sample(True)
+            if epoch != recoveries():
+                raise hard_stop('对中复核期间发生重连，未向领奖点前进')
+            task.info_set('历练星芒', f'左移后复核 {fresh.page}，星芒可见 {fresh.reward_star is not None}')
+            if fresh.page not in interaction and (
+                    fresh.page not in field_pages or not fresh.reward_star_checked or fresh.reward_star is None
+                    or fresh.reward_edge is not None or fresh.reward_recovered):
+                raise hard_stop('领奖点对中后位置不稳定，未前进或按 F，请人工核对')
+            return fresh
+
+        while True:
+            guard()
+            check_budget()
+            if current.page in ('reward_prompt', 'single', 'double', 'result'):
+                return current
+            point = current.reward_star
+            saw_star |= point is not None
+            # 只有纯搜索阶段完整扫过一段仍无目标，才允许交还原有回传流程。
+            # 一旦进入对中、侧移或冲刺，丢标也不能当作首次搜索失败。
+            if (prepare and not saw_star and (guide_sweeps or guide_turns >= 72)):
+                task.sleep(.35)
+                check_budget()
+                current = sample(True)
+                if current.page in interaction:
+                    return current
+                task.sleep(.12)
+                check_budget()
+                fresh = sample(True)
+                if fresh.page in interaction:
+                    return fresh
+                if (current.page not in reward_routes | search_pages
+                        or not current.reward_star_checked or not fresh.reward_star_checked
+                        or not _same_view(current, fresh)):
+                    raise hard_stop('搜索后画面未稳定，未回传或领取')
+                if current.reward_star or fresh.reward_star:
+                    saw_star = True
+                    current = fresh
+                    continue
+                search_missed = True
+                task.info_set('历练选路', '主动搜索并停稳复核后仍未见星芒，检查备用路线')
+                return fresh
+            source = '领奖点'
+            if point is None:
+                crossings = 0
+                # 屏边宝箱图标只用于引路：告诉镜头往哪边转。绝不把屏边图标
+                # 坐标当作画内落点、对中点或前进目标，也不把图标当可领取证据。
+                page = current.page
+                icon_x = current.reward_edge[0] if current.reward_edge is not None else None
+                # 方向只在第一次取得，此后一路同向找完这一圈。旧识别会在转动时把
+                # 同一图标报成 left/right/adjacent 交替，逐帧听它会原地来回摆头。
+                if guide_direction is None:
+                    if page.startswith('reward_right') or (icon_x is not None and icon_x >= 960):
+                        guide_direction = 'right_far'
+                    else:
+                        guide_direction = 'left_far'
+                guide = guide_direction
+                if _can_aim_sweep(native):
+                    # 平滑引路：鼠标线程持续同向转动，识别并行进行。初始方向只取
+                    # 一次，之后即使途中丢帧也不再按左右页逐帧反向摆头。
+                    if guide_deadline is None:
+                        guide_deadline = clock() + 60.0
+                    if clock() >= guide_deadline:
+                        raise RuntimeError('已连续寻找 60 秒仍未观察到蓝白星芒；未前进、未按 F')
+                    sweep = 'right' if guide == 'right_far' else 'left'
+                    state = {'last': current, 'seen': None}
+
+                    def observe_guide():
+                        seen = sample(True)
+                        if (prepare and seen.page not in interaction
+                                and (seen.page not in reward_routes | search_pages or not seen.reward_star_checked)):
+                            raise hard_stop('星芒搜索时画面不明，未回传或领取')
+                        state['last'] = seen
+                        if (seen.page in ('reward_prompt', 'single', 'double', 'result')
+                                or seen.reward_star is not None):
+                            state['seen'] = seen
+                            return seen
+                        return None
+
+                    task.info_set('历练星芒 引路',
+                                  f'屏内未见领奖点；平滑单向 {sweep} 寻找（当前方向页 {page} 仅参考，不逐帧反向）')
+                    found = native.training_aim_sweep(sweep, check_budget, observe_guide, max_seconds=15.0)
+                    current = found if found is not None else state['last']
+                    guide_sweeps += 1
+                    star = current.reward_star
+                    saw_star |= star is not None
+                    task.info_set('历练星芒 引路',
+                                  f'平滑单向 {sweep} 第 {guide_sweeps} 段结束：'
+                                  + (f'领奖点 x={star[0]:.0f}' if star is not None
+                                     else f'页面 {current.page}，未观察到蓝白星芒'))
+                    # 引路也是连续转动，停下时镜头仍可能滑行/采集稍滞后；等停稳后重新取位置，
+                    # 不能拿运动中的旧坐标直接当作已对中。
+                    if current.reward_star is not None and current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                        task.sleep(.50)
+                        settled = sample(True)
+                        for _retry in range(2):
+                            if settled.page in ('reward_prompt', 'single', 'double', 'result') or settled.reward_star is not None:
+                                break
+                            task.sleep(.30)
+                            settled = sample(True)
+                        steady = settled.reward_star
+                        task.info_set('历练星芒 引路停稳复核',
+                                      f'停止时 x={star[0]:.0f}，停稳后 ' + (f'x={steady[0]:.0f}' if steady is not None else f'页面 {settled.page}，未见到领奖点'))
+                        current = settled
+                    continue
+                if guide_turns >= 72:
+                    raise RuntimeError('已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F')
+                if guide_attempts >= 84:
+                    raise RuntimeError(f'领奖点引路尝试 {guide_attempts} 次仅转 {guide_turns} 次，未观察到蓝白星芒，停止输入')
+                outcome = native.training_turn(guide, check_budget)
+                guide_attempts += 1
+                if outcome == 'turned':
+                    guide_turns += 1
+                elif outcome not in ('recentered', 'edge_retry'):
+                    raise RuntimeError(f'领奖点引路转向未执行（{outcome}），停止输入')
+                task.info_set('历练星芒 引路', f'屏内未见领奖点；锁定单向 {guide}（当前宝箱方向页 {page} 仅参考）无右键 尝试{guide_attempts} → {outcome}；已转{guide_turns}/72')
+                task.sleep(.08)
+                current = sample(True)
+                continue
+            dx = point[0] - 960
+            if abs(dx) <= center_tol:
+                epoch = recoveries()
+                # 两个位置可能成对交替。和宝箱标记一样，连续四帧稳定才起步。
+                # 与首帧比较，避免每次小幅漂移累计成明显跳位。
+                for _ in range(3):
+                    task.sleep(.12)
+                    check_budget()
+                    verified = sample(True)
+                    if epoch != recoveries():
+                        raise RuntimeError('对中复核期间发生重连，未向领奖点前进')
+                    if verified.page in ('reward_prompt', 'single', 'double', 'result'):
+                        return verified
+                    if verified.page not in field_pages:
+                        raise hard_stop('对中复核未确认领奖场景，未前进或按 F')
+                    fresh = verified.reward_star
+                    if (fresh is None or not verified.reward_star_checked
+                            or abs(fresh[0] - 960) > center_tol
+                            or max(abs(a-b) for a, b in zip(point, fresh)) > center_tol):
+                        raise RuntimeError('领奖点对中后位置不稳定，未前进或按 F，请人工核对')
+                point = fresh
+                break
+            guide_deadline = None
+            if attempts >= turn_cap + 3:
+                raise RuntimeError(f'领奖点对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
+            if turns >= turn_cap:
+                raise RuntimeError(f'领奖点对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
+            if _can_aim_sweep(native):
+                # 一次平滑连续无右键转向：独立鼠标线程按真实时间均匀移动，
+                # 识别并行观察星芒，到中线或越过中线立即停。途中丢帧（背景
+                # 变亮/遮挡使白光暂不可见）不能当成已经对中，保持同向继续观察。
+                sign = 1 if dx > 0 else -1
+                task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；开始一次连续无右键转向（到中线±{center_tol}px即停）')
+                state = {'last': current}
+
+                def observe_sweep():
+                    seen = sample(True)
+                    state['last'] = seen
+                    if seen.page in ('reward_prompt', 'single', 'double', 'result'):
+                        return seen
+                    star = seen.reward_star
+                    if star is None:
+                        return None
+                    after = star[0] - 960
+                    # 到达容差或预计滑行后会越过中线即停止，不再冲过头后反复微调。
+                    stop_tol = AIM_STOP_TOL if abs(dx) <= AIM_FINE_DISTANCE else center_tol
+                    sweep_speed = (AIM_COARSE_SPEED if abs(dx) > AIM_FINE_DISTANCE
+                                   else AIM_MID_SPEED if abs(dx) > AIM_MID_DISTANCE
+                                   else AIM_FINE_SPEED)
+                    if _aim_stop_reached(after, sign, sweep_speed, stop_tol):
+                        return seen
+                    return None
+
+                sweep = 'right' if dx > 0 else 'left'
+                distance = abs(dx)
+                if distance > AIM_FINE_DISTANCE:
+                    sweep_speed = AIM_COARSE_SPEED
+                elif distance > AIM_MID_DISTANCE:
+                    sweep_speed = AIM_MID_SPEED
+                else:
+                    sweep_speed = AIM_FINE_SPEED
+                task.info_set('历练星芒 对中速度',
+                              f'距中线 {distance:.0f}px，用 {sweep_speed:.0f}/秒平滑靠近；停稳复核后再决定是否前进')
+                result = native.training_aim_sweep(
+                    sweep, check_budget, observe_sweep,
+                    max_seconds=AIM_FINE_SECONDS, speed=sweep_speed)
+                before = current
+                current = result if result is not None else state['last']
+                turns += 1
+                attempts += 1
+                finished = current.reward_star
+                task.info_set('历练星芒 连续转向', f'{source} 结束于 ' + (f'x={finished[0]:.0f}' if finished is not None else f'页面 {current.page}') + f'；第 {turns} 次连续转向')
+                if current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                    # 连续转向时画面采集可能略滞后，且停下鼠标后镜头还会滑行一小段。
+                    # 等镜头真正停稳，再用新的静止画面复核；只有这一刻仍在容差内才允许前进。
+                    task.sleep(.55)
+                    settled = sample(True)
+                    for _retry in range(2):
+                        if settled.page in ('reward_prompt', 'single', 'double', 'result') or settled.reward_star is not None:
+                            break
+                        task.sleep(.30)
+                        settled = sample(True)
+                    steady = settled.reward_star
+                    task.info_set(
+                        '历练星芒 停稳复核',
+                        ('停止时 x=%.0f，停稳后 x=%.0f（须在 960±%spx 内才前进）'
+                         % (finished[0], steady[0], center_tol))
+                        if finished is not None and steady is not None
+                        else ('停止时未见领奖点，停稳后仍未见到，继续寻找'
+                              if steady is None else f'停止时未确认领奖点，停稳后领奖点 x={steady[0]:.0f}'))
+                    # 仅用静止帧计数，单次越线、远距离大转向或仅见屏边指引均不横移。
+                    crossed = (not sidestepped and steady is not None and finished is not None
+                               and before.page in field_pages and settled.page in field_pages
+                               and before.reward_star_checked and settled.reward_star_checked
+                               and settled.reward_edge is None and not settled.reward_recovered
+                               and abs(dx) <= AIM_FINE_DISTANCE and dx * (steady[0] - 960) < 0
+                               and center_tol < abs(steady[0] - 960) <= AIM_FINE_DISTANCE
+                               and abs(steady[1] - point[1]) <= center_tol)
+                    crossings = crossings + 1 if crossed else 0
+                    current = settled
+                    if crossings >= 2:
+                        sidestepped = True
+                        current = clear_view(current)
+                if current.reward_star is None and current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                    # 转向途中星芒暂时不可见：不能当成已对中，也不能回到最初的
+                    # 方向重新找；保持刚才实际移动的方向平滑找回来再继续对中。
+                    guide_deadline = clock() + 60.0
+                    guide_direction = 'right_far' if sign > 0 else 'left_far'
+                continue
+            small_turn = 'right_small' if dx > 0 else 'left_small'
+            outcome = native.training_turn(small_turn, check_budget)
+            attempts += 1
+            if outcome == 'turned':
+                turns += 1
+            elif outcome not in ('recentered', 'edge_retry'):
+                raise RuntimeError(f'领奖点对中转向未执行（{outcome}），停止输入')
+            # recentered 只把光标挪到可行起点，并没有转视角；下一帧重新认星再转。
+            # edge_retry 同理未发送位移。二者都不能算转向，更不能据此说完成或继续前进。
+            task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {small_turn} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
+            task.sleep(.12)
+            current = sample(True)
+        task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')
+        taps = [0]
+        next_f = [0.0]
+        stopped = [None]
+
+        def should_release(*, recheck=True):
+            # 守卫或取帧异常沿调用栈上交，交由驱动的 finally 松键，不能吞掉停止信号。
+            if walk_probe is not None:
+                ui, star = walk_probe()
+            else:
+                seen = sample(True)
+                ui, star = seen.page, seen.reward_star
+            if ui == 'reward_prompt':
+                stopped[0] = '新帧确认领奖提示已出现'
+                return True
+            if ui in ('single', 'double', 'reward_panel', 'result'):
+                stopped[0] = '新帧确认单倍/双倍面板已出现'
+                return True
+            if star is None:
+                stopped[0] = '新帧未见领奖星芒'
+                return True
+            if abs(star[0] - 960) > walk_tol:
+                # 近距离星芒可能短暂跳动。小幅越界时立即复读一次，中间不按 F。
+                if recheck and abs(star[0] - 960) <= 2 * walk_tol:
+                    check_budget()
+                    return should_release(recheck=False)
+                stopped[0] = f'星芒已偏离中线（x={star[0]:.0f}，允许 ±{walk_tol:.0f}px）'
+                return True
+            return False
+
+        def tap_f_while_walking():
+            if clock() < next_f[0] or monotonic() >= walk_deadline:
+                return False
+            check_budget()
+            if should_release():
+                return True
+            # 取帧探针本身也会耗时；在发送 F 之前再核对一次 6 秒长按上限。
+            # 到限就让驱动松键，不能把最后一次点按拖到限外。
+            if monotonic() >= walk_deadline:
+                return False
+            native.activity_tap_during_hold('f', check_budget)
+            taps[0] += 1
+            next_f[0] = clock() + f_period
+            if monotonic() >= walk_deadline:
+                return False
+            return should_release()
+
+        walk_started = clock()
+        walk_deadline = monotonic() + walk_seconds
+        native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
+                             release_when=tap_f_while_walking)
+        walked = max(0.0, min(walk_seconds, clock() - walk_started))
+        released = f'提前松开：{stopped[0]}' if stopped[0] else '到 6 秒上限松开'
+        task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，连点 F {taps[0]} 次，{released}')
+        until = clock() + 8.0
+        last = None
+        # 放开按键后只观察，既限制墙钟时间也限制采样次数。
+        for index in range(12):
+            if clock() >= until:
+                break
+            guard()
+            check_budget()
+            seen = sample(True)
+            last = seen.page
+            task.info_set('历练星芒', f'松键后第 {index+1} 帧 {last}，F {taps[0]} 次')
+            if seen.page in ('single', 'double', 'result'):
+                return seen
+            if seen.page == 'reward_prompt':
+                return seen
+            if index < 11:
+                task.sleep(.15)
+        if last in ('reward_walk', 'reward_adjacent'):
+            raise hard_stop(f'一次 {walked:.1f} 秒长按后仍在战后移动页，F 连点 {taps[0]} 次；未确认领奖页，未重复按 F 或领取')
+        reason = f'；提前松手原因：{stopped[0]}' if stopped[0] else ''
+        raise hard_stop(f'领奖点对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取{reason}')
+
+    view = wait(reward_routes | search_pages, 14, choose_route=bool(prepare and auto_rate),
                 reason='未确认战后大世界或奖励指引，未转动或领奖')
-    if view.page in search_pages:
-        # 已确认战斗结束且回到可安全原地转动的画面。先向一个方向扫描，
-        # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
-        search.open_round('战后未见奖励标记')
-        view = search_reward(view, reward_routes, 'right', initial=True)
+    # 只在第一次战后观察时选路。开始对中后，交互或画面不明时停手。
+    use_star = auto_rate and view.reward_star_checked and view.page != 'reward_prompt'
+    if use_star:
+        task.info_set('历练导航', '战后原地对准星芒')
+        # 取帧可能触发重连。先让驱动松键或结束转向线程，再等待网络。
+        # 中断时无法知道最后一次 F 是否已生效，不从旧坐标继续移动或补按。
+        approached = None
+        watch = getattr(native, 'watch_player', None)
+        # 仅前台驱动监听本机真实按键，子会话沿用自身的接管保护。
+        with (watch() if callable(watch) else nullcontext()) as player:
+            with release_on_reconnect():
+                approached = star_reward(view)
+            check_player()
+        player = None
+        if approached is None:
+            fresh = sample(True)
+            raise hard_stop(f'星芒接近中发生重连，恢复后页面 {fresh.page}，未补按 F 或提交领取')
+        view = approached
+        if view.page == 'result':
+            raise hard_stop('星芒接近时已见结算页，未提交领取，请人工核对')
+        if view.page == 'reward_prompt':
+            send(view, True)
+            view = wait({'single','double'})
+    if not use_star or search_missed:
+        # 有领取提示就直接领。只对已核对过目标的场次回传一次，不再走入场流程。
+        known_target = start_page in ('prep', 'scroll', 'list', 'travel') or expected_energy is not None
+        # 腐化实验可能需要再下翻才能找回卡片，离开前无法确认列表位置；保留现场，按原路线找奖。
+        if (prepare and known_target and view.page != 'reward_prompt' and target != '腐化实验'
+                and (view.page in search_pages or view.reward_marker or view.reward_edge)):
+            check_budget()
+            journal.assert_clear()
+            task.info_set('历练导航', f'战后返回「{target}」领取奖励')
+            native.send_reward_esc(check_budget)
+            reward = False
+            prepare(task, native, lease, journal, sample, check_budget, after_combat=True)
+            view = wait({'prep', 'scroll', 'list'})
+            if view.energy is None or (not all_energy and not regenerated(baseline, view.energy)):
+                raise RuntimeError('战后回传时精力与入场基线不符，未继续')
+            if reason := travel_to_target(returning=True):
+                return reason
+            reward = True
+            view = wait(reward_routes | search_pages, 32, reason='回传后未确认奖励画面，未进入新挑战')
+        if view.page in search_pages:
+            # 已确认战斗结束且回到可安全原地转动的画面。先向一个方向扫描，
+            # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
+            search.open_round('战后未见奖励标记')
+            view = search_reward(view, reward_routes, 'right', initial=True)
 
-    def check_walk():
-        check_budget()
-        journal.assert_clear()
+        def check_walk():
+            check_budget()
+            journal.assert_clear()
 
-    marker = view.reward_marker or view.reward_edge
-    if marker:
-        check_walk()
-        check_turn(check_walk)
-    if marker and calibrated:
-        view = walk_reward(task, native, sample, check_walk, measure_turn, search, monotonic, marker,
-                           anchor_loops=view.reward_loops)
-    else:
-        # 没量到转角时仍按原来的小步和上限逐次核对。
-        view = approach(view, 'reward_walk', 'reward_prompt')
-    send(view, True)
-    view = wait({'single','double'})
+        marker = view.reward_marker or view.reward_edge
+        if marker:
+            check_walk()
+            check_turn(check_walk)
+        if marker and calibrated:
+            view = walk_reward(task, native, sample, check_walk, measure_turn, search, monotonic, marker,
+                               anchor_loops=view.reward_loops)
+        else:
+            # 没量到转角时仍按原来的小步和上限逐次核对。
+            view = approach(view, 'reward_walk', 'reward_prompt')
+        if view.page == 'reward_prompt':
+            view = settled('reward_prompt', check_walk, '走到宝箱旁，没停在能领取的地方')
+        send(view, True)
+        view = wait({'single','double'})
     if view.energy is None:
         return '领奖页未读清当前精力，未提交领取'
     if not all_energy:
@@ -1676,7 +2429,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             and result.retry_point and retry_price_ok):
         check_budget()
         journal.assert_clear()
-        if sample(True) != result:
+        if sample(True, prefer_result=True) != result:
             raise RuntimeError('再来一次按钮或结算页已变化，未提交续战')
         retry_token = journal.begin(ActionPlan(
             'training','training_restart','result','training_retry',
@@ -1707,8 +2460,10 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
 def open_session(task, native, lease, *, target, settings, navigable=False, auto_rate=False):
     """一次连续挑战的取帧与守卫。settings() 在设置变化时抛出；队列每项各开一次，识别与守卫不复制。
 
-    sample 的 landing 只用于行装直达后接近入口。leaving 只供独立队列在每次换副本（含第 1 项）和读培养目标列表的导航阶段使用，
+    sample 的 landing 只用于行装直达后接近入口。leaving 只供独立队列、全部消耗的后续组和读培养目标列表时导航使用，
     把副本入口的交互提示或靠近画面改按大世界导航识别，不对该入口做任何操作；其他调用方不传。"""
+    if auto_rate:
+        _require_foreground_training(native)
     gate = FrameGate()
     deadline = monotonic()+min(900, max(10, int(task.config['总超时（秒）'])))
     features = task.executor.feature_set
@@ -1740,8 +2495,8 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             return frame if view.page in (*TURNS, 'reward_world', 'reward_search_world', 'reward_walk', 'reward_adjacent') else None
         return turn_rate.ready(native, picture, check, task.sleep)
 
-    def sample(reward=False, *, leaving=False, with_frame=False, landing=False):
-        nonlocal checked, turn_last, turn_pending, marker_last, near_hint
+    def capture():
+        nonlocal checked, turn_pending, turn_last, marker_last, near_hint
         guard()
         frame = read_frame(gate, task, native, guard)
         if (frame.shape[:2] != (1080,1920) or not supported_size(native.size)
@@ -1756,6 +2511,20 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
                     features.feature_exists('sp_auto_'+k) for k in (*NEEDS,*combat.NEEDS,*LEVEL_NEEDS)):
                 raise TrainingSkip('本地历练或战斗模板不完整')
             checked = True
+        return frame
+
+    def walk_probe():
+        """W+Shift 长按期间的一帧轻量观察：(领奖界面, 星芒位置)。
+
+        复用 sample 的 guard、窗口身份、客户区与 FrameGate 时间戳校验：重复/过期帧、
+        窗口变化或守卫失败都会抛出，由冲刺回调立刻松手。只比模板与星芒，不做 OCR。
+        """
+        frame = capture()
+        return _walk_probe_result(frame, features)
+
+    def sample(reward=False, *, leaving=False, with_frame=False, landing=False, prefer_result=False, walking=False):
+        nonlocal turn_last, turn_pending, marker_last, near_hint
+        frame = capture()
 
         def hit(name,x,y,r,b,threshold=.90):
             spec = Feature('sp_auto_'+name, (x/1920,y/1080,r/1920,b/1080))
@@ -1795,7 +2564,12 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
         view = recognize(frame, task, hit, reward, target, edge_hit=edge_hit if reward else None,
                          marker_evidence=evidence, near_hint=near_hint, glow=glow if reward else None,
                          shape=shape if reward else None,
-                         bright_key=bright_key, plain_key=plain_key, landing=landing)
+                         bright_key=bright_key, plain_key=plain_key, landing=landing, prefer_result=prefer_result,
+                         features=features, walking=walking)
+        if reward and auto_rate and not walking and view.page not in {'single', 'double', 'result', 'reward_prompt'}:
+            from src.daily_flow.modules.training_reward_star import daily_star_point
+            star = daily_star_point(frame)
+            view = replace(view, reward_star=star, reward_star_checked=True)
         if (reward and view.page in ('reward_walk','reward_adjacent') and view.reward_marker is not None
                 and not view.reward_recovered and not view.reward_loops):
             near_hint = view.reward_marker
@@ -1828,7 +2602,8 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             view = replace(view, picture=frame)
         return (view, frame) if with_frame else view
 
-    return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn)
+    return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn,
+                           walk_probe=walk_probe)
 
 
 
@@ -1886,7 +2661,12 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
             raise TrainingSkip('当前实际精力不足以支付单场，未入场' if direct_only
                                else '本轮精力预算低于单场费用，未入场；'+TAKEOVER_HINT)
     if prepare:
-        prepare(task, native, lease, journal, session.sample, session.guard)
+        # 全部消耗只有后续组预先分好了场数。上组退出时可能仍有旧机关提示，
+        # 仅导航时按大世界重新核对，再从列表选本组目标。首次入场和局内续战不变。
+        next_group = (direct_only and auto_rate and all_plan_targets is None
+                      and type(planned_runs) is int and planned_runs > 0)
+        navigate = (lambda: session.sample(leaving=True)) if next_group else session.sample
+        prepare(task, native, lease, journal, navigate, session.guard)
     if all_plan_targets is not None:
         # 全部消耗的体力药只能在首次分组前使用一次：补到余额能支付更多场（每瓶+60＝多2份），
         # 之后按更新后的余额分配；后续分组 potions=None。
@@ -1959,11 +2739,12 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
                       receipt=receipt, direct_only=direct_only, auto_rate=auto_rate, single_only=single_only,
                       single_last=single_last, charge_limits=charges,
                       turn_probe=session.turn_probe, measure_turn=session.measure_turn,
+                      walk_probe=getattr(session, 'walk_probe', None),
                       prepare=prepare)
 
 
 def run_rounds(policy, task, native, lease, journal, sample, guard, *,
-               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None,
+               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, walk_probe=None, expected_energy=None,
                auto_rate=False, prepare=None, single_only=False, single_last=False, charge_limits=None):
     """expected_energy：队列中相邻同一副本接续时，上一项末场入场前余额减本场费用；首场即按退回入口再进核对。"""
     from src.daily_flow import consumption_plan as consumption
@@ -2038,9 +2819,11 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             remaining = limits[index] if auto_rate else (policy.budget or 0) - spent
             try:
                 message = execute(task, native, lease, journal, sample, guard, target=target, receipt=current,
+                                  prepare=prepare,
                                   direct_only=direct_only, auto_rate=flexible, single_only=single_only,
                                   charge_limit=this_limit, expected_energy=expected, turn_probe=turn_probe,
-                                  from_restart=from_restart, measure_turn=measure_turn, reentered=reentered,
+                                  from_restart=from_restart, measure_turn=measure_turn, walk_probe=walk_probe,
+                                  reentered=reentered,
                                   retry_next=bool(shared is None and charge_limits is None and index+1 < policy.runs
                                                   and policy.allows(index+1) and not policy.reserve
                                                   and (auto_rate or not policy.verify_each)),

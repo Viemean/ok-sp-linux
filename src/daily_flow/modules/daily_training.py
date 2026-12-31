@@ -250,12 +250,29 @@ class DailyTraining(_Training):
         except RuntimeError as error:
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None
             monitors = native.hwnd_window.visible_monitors
             if native in monitors:
                 monitors.remove(native)
+
+
+def _with_settlements(note, rounds, planned):
+    """只汇总已提交且已核验的领奖。相邻场次之间可能恢复精力，保留每次实读值。"""
+    submitted = [r for r in rounds.values() if r.submitted]
+    if not submitted:
+        return note
+    verified = [r for r in submitted if r.verified and r.charged in (30, 60)]
+    balances = '、'.join(str(r.energy_before) if r.energy_before is not None else '未知' for r in verified)
+    line = f'{planned}，已核验结算 {len(verified)} 场，共 {sum(r.charged for r in verified)} 精力'
+    if balances:
+        line += f'，各场领奖前精力依次为 {balances}'
+    if len(verified) < len(submitted):
+        line += f'，另有 {len(submitted) - len(verified)} 场未核实费用'
+    return f'{note}\n{line}。'
 
 
 class DailyTrainingAll(_Training):
@@ -278,6 +295,9 @@ class DailyTrainingAll(_Training):
             rounds = {r.serial: r for receipt in self.receipts for r in [receipt, *receipt.later_rounds]}
             submitted = frozenset(key for key, r in rounds.items() if r.submitted)
             verified = frozenset(key for key, r in rounds.items() if r.verified)
+            initial = getattr(task, '_daily_all_allocations', None)
+            if initial:
+                note = _with_settlements(note, rounds, f'初始分配 {sum(n for _, n in initial) * 30} 精力')
             return TrainingResult(self.module_id, status, self.title, self.evidence_level,
                                   actions=len(submitted), verified_actions=len(verified),
                                   returned_home=home, returned_menu=menu, note=note,
@@ -407,6 +427,8 @@ class DailyTrainingAll(_Training):
             task.info_set('历练停止', f'{type(error).__name__}: {error}')
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None
@@ -438,6 +460,8 @@ class DailyTrainingCount(_Training):
             rounds = {r.serial: r for receipt in self.receipts for r in [receipt, *receipt.later_rounds]}
             submitted = frozenset(key for key, r in rounds.items() if r.submitted)
             verified = frozenset(key for key, r in rounds.items() if r.verified)
+            if submitted:
+                note = _with_settlements(note, rounds, f'计划上限 {sum(amount for _, amount in self.entries)} 精力')
             return TrainingResult(self.module_id, status, self.title, self.evidence_level,
                                   actions=len(submitted), verified_actions=len(verified),
                                   returned_home=home, returned_menu=menu, note=note,
@@ -513,6 +537,8 @@ class DailyTrainingCount(_Training):
             task.info_set('历练停止', f'{type(error).__name__}: {error}')
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None

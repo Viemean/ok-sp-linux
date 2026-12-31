@@ -6,6 +6,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from math import ceil, hypot
 import re
+from unicodedata import normalize
 
 from src.daily_flow.ocr import find, read
 
@@ -152,10 +153,28 @@ def slots(frame, task):
     return tuple(found)
 
 
+_ACCEPT_RE = re.compile(r'^(?:[\W_]{0,2}[A-Za-z][\W_]{0,2}|[\W_口回]{0,2})?接取(?:悬赏令?)?[\W_]{0,2}$')
+
+
+def _joined(words):
+    lines = []
+    for text, (x, y) in sorted(words, key=lambda item: (item[1][1], item[1][0])):
+        if lines and abs(y - lines[-1][0]) <= 20:
+            lines[-1][1].append((x, text))
+        else:
+            lines.append((y, [(x, text)]))
+    return ''.join(text for _, row in lines for _, text in sorted(row))
+
+
 def accept(frame, task):
-    """悬赏令上的接取按钮。从板上点开的写「接取悬赏令」，前往告示板时弹出来的只写「接取」；「已接取」不算。"""
-    points = [point for text, point in read(frame, task, ACCEPT_AREA) if '接取悬赏令' in text or text == '接取']
-    return points[0] if len(points) == 1 else None
+    """悬赏令上的接取按钮。从板上点开的写「接取悬赏令」，前往告示板时弹出来的只写「接取」；「已接取」等不算。"""
+    words = [(text, point) for text, point in read(frame, task, ACCEPT_AREA) if text]
+    if not words or max(y for _, (_, y) in words) - min(y for _, (_, y) in words) > 20:
+        return None
+    if not _ACCEPT_RE.fullmatch(normalize('NFKC', _joined(words))):
+        return None
+    points = [point for word, point in words if re.search('[\u4e00-\u9fff]', word) and not set(word) <= {'口', '回'}]
+    return (round(sum(x for x, _ in points) / len(points)), round(sum(y for _, y in points) / len(points)))
 
 
 def offer(frame, task):
@@ -169,8 +188,12 @@ def offer(frame, task):
 
 
 def questioned(frame, task, area, tilt):
-    """名字的位置只写着问号。"""
-    return any(set(text) <= set('？?') for text, _ in read(frame, task, area, tilt=tilt, threshold=.5))
+    """名字的位置只写着问号（至少两个，允许被拆成多段）。"""
+    words = read(frame, task, area, tilt=tilt, threshold=.5)
+    if named(words):
+        return False
+    return sum(len(cleaned) for text, _ in words
+               if (cleaned := text.strip()) and set(cleaned) <= set('？?')) >= 2
 
 
 def same(name, other):
@@ -236,9 +259,9 @@ def remaining(frame, task):
 
 def outcome(frame, task):
     """结算页：(「悬赏目标已达成」等结果, 去下一步的按钮)，没打过时是「战斗失败」和「复苏」；不是结算页时为 None。"""
-    texts = [text for text, _ in read(frame, task, RESULT_AREA)]
+    text = _joined(read(frame, task, RESULT_AREA))
     for name, following in ((FOUND, GOTO), (CAUGHT, '查看其他悬赏'), (SOLVED, GOTO), (BEATEN, '复苏')):
-        if name in texts and (name == BEATEN or '挑战成功' in texts) and (point := find(frame, task, NEXT_AREA, following)):
+        if name in text and (name == BEATEN or '挑战成功' in text) and (point := find(frame, task, NEXT_AREA, following)):
             return name, point
     return None
 

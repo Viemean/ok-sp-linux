@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from ok import TriggerTask
 from ok.ui.qt.kit import icon
 
-from src import linux_overlay_host, task_settings
+from src import combat_preferences, linux_overlay_host, task_settings
 from src.daily_flow.reconnect import monotonic
 from src.daily_flow import battle_mode, mode_prompt, reconnect
 from src.daily_flow.actions import LeaseBusy, acquire_window_lease, check_task_runtime
@@ -16,7 +16,7 @@ from src.daily_flow.modules import combat, fight_icon, map_travel, qte, story
 from src.daily_flow.player_input import PlayerInput, f10_down, last_input_tick, player_idle
 from src.daily_flow.window_retry import INTERRUPTIONS, RetryExhausted, WindowTemporarilyBlocked
 from src.tasks.AxisTask import AxisAssist
-from src.tasks.BaseSPTask import BaseSPTask
+from src.tasks.BaseSPTask import BaseSPTask, background_clicks
 from src.tasks.CombatTask import CombatTask
 from src.tasks.StoryTask import NUDGE, StoryTask
 
@@ -52,7 +52,7 @@ class Assist(TriggerTask):
         return linux_overlay_host.is_game_foreground(window)
 
     def wants_background(self):
-        return False
+        return background_clicks(self)
 
     def can_run_window(self):
         if not self.wants_background():
@@ -169,17 +169,14 @@ class CombatAssist(FightAssist, CombatTask):
 
     def arrange_settings(self):
         task_settings.arrange(
-            self, [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
-            [AUTO_SIMPLE, BG_INPUT, combat.FINISH, combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
+            self, [], [AUTO_SIMPLE, BG_INPUT, '总超时（秒）'],
             descriptions={
-                **combat.DESCRIPTIONS,
                 AUTO_SIMPLE: '打完这场去设置里切，不在战斗中切',
                 BG_INPUT: '实验功能，默认关闭。普攻/化解/闪避走后台消息，不抢鼠标焦点。',
-            },
-            tips=combat.TIPS)
+            })
 
     def wants_background(self):
-        return bool(getattr(self, 'config', {}).get(BG_INPUT, False))
+        return super().wants_background() or bool(getattr(self, 'config', {}).get(BG_INPUT, False))
 
     def disable(self):
         self._pending_mode = None
@@ -195,7 +192,7 @@ class CombatAssist(FightAssist, CombatTask):
 
     def _battle_page(self, frame):
         from types import SimpleNamespace
-        only = SimpleNamespace(config={combat.SINGLE: self.config.get(combat.SINGLE)})
+        only = SimpleNamespace(config=combat_preferences.effective(self), executor=self.executor)
         hit = combat.frame_hit(frame, self.executor.feature_set)
         player = combat.Player(untimed=True)
         page = player.step(frame, only, hit)['page']
@@ -247,7 +244,7 @@ class CombatAssist(FightAssist, CombatTask):
         self.info_set('状态', '看到战斗，接手')
         bg = bool(getattr(native, 'is_background', False))
         self._fight_window = native.identity
-        with PlayerInput() as raw_player:
+        with PlayerInput(foreground_target=native.target if bg else None) as raw_player:
             player = _ForegroundPlayer(raw_player, self.on_foreground) if bg else raw_player
             try:
                 result = combat.run_combat(self, native, lease, journal, lost_after=FIGHT_LOST, untimed=True,
@@ -364,7 +361,9 @@ class StoryAssist(Assist, StoryTask):
 
     def engage(self, native, lease):
         self._skips, self._control_since = self._skips or 0, None
-        with PlayerInput() as player:
+        bg = getattr(native, 'is_background', False) is True
+        with PlayerInput(foreground_target=native.target if bg else None) as raw_player:
+            player = _ForegroundPlayer(raw_player, self.on_foreground) if bg else raw_player
             self._skips += self.run_loop(native, lease, lost_after=STORY_LOST, player_acting=lambda: player.touched)
 
 

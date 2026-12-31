@@ -168,6 +168,18 @@ class PreviousPendingTests(unittest.TestCase):
         self.assertEqual(dict(result_rows(self.blocked(broken)))['上轮操作待核验'],
                          '存在未核验的操作记录，请人工核对：记录文件 daily-pending.json · 记录无法读取，原样保留')
 
+    def test_spaced_windows_paths_preserve_record_filename(self):
+        pending = ('存在未核验的日常操作记录，禁止新的自动输入；请先人工核对（'
+                   r'待核文件=D:\Program Files\ok-sp\configs\daily-pending.json（非日志，清空日志无效）；'
+                   '操作=estate:income）。')
+        self.assertEqual(dict(result_rows(self.blocked(pending)))['上轮操作待核验'],
+                         '存在未核验的操作记录，请人工核对：操作 estate:income · 记录文件 daily-pending.json')
+        blocked = ('存在未核验的归档异常保护记录，请人工核对：'
+                   r'记录文件 C:\My Games\ok-sp\configs\daily-pending-blocked-1.json '
+                   '（未核对的记录在 pending-archive 中）')
+        self.assertEqual(dict(result_rows(self.blocked(blocked)))['上轮操作待核验'],
+                         '存在未核验的操作记录，请人工核对：记录文件 daily-pending-blocked-1.json')
+
     def test_a_module_that_acted_is_never_treated_as_blocked(self):
         report = self.blocked()
         report.modules[0].actions = report.action_count = 1
@@ -287,6 +299,32 @@ class DailyTaskDisplayTests(unittest.TestCase):
         keys = [k for k, _ in self.rows()]
         self.assertNotIn(RESULT_PREFIX + '侦探行令', keys)
         self.assertNotIn(RESULT_PREFIX + '历练 · 实战锻炼', keys)  # 已授权时不再显示构建期跳过。
+
+    def test_single_card_keeps_daily_checkpoint_and_game_open(self):
+        from src.daily_flow.daily_plans import Plans
+        task = self.task
+        task.config['保存执行报告'] = False
+        resume = task.checkpoint_store.path
+        resume.write_bytes(b'previous daily')
+        plans = Plans(task, resume.with_name('daily_plans.json'))
+        restore = plans.borrow_selection('邮件')
+
+        def mail():
+            report = DailyReport.create()
+            report.modules.append(ModuleResult('mail', ModuleStatus.COMPLETED, '邮件', returned_home=True))
+            task._checkpoint_progress(report, 'acquired')
+            self.assertTrue(task.checkpoint_journal.auto_file)
+            return report.finish('completed')
+
+        with patch.object(self.module.DailyOrchestrator, 'run', side_effect=mail), patch(
+            'src.daily_shutdown.capture_daily_game', return_value=None
+        ) as capture:
+            task.run()
+            restore()
+            self.assertEqual(resume.read_bytes(), b'previous daily')
+            capture.assert_not_called()
+            task.run()
+            capture.assert_called_once()
 
     def test_only_a_finished_recheck_with_nothing_left_skips_the_window(self):
         self.task.config.update({'保存执行报告': False, '自动历练': False})

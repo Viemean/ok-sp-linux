@@ -95,6 +95,12 @@ class ReadingTests(unittest.TestCase):
         self.words = []
         self.assertIsNone(street_ui.onward(self.frame, self.task, MENU))
 
+    def test_affairs_title_can_be_read_even_when_dimmed(self):
+        for light, ready in ((212, True), (106, False)):
+            self.frame[50:70, 360:400] = light
+            self.assertEqual(self.page(('城中动向', 180, 60), ('万能事务', 380, 60)), street_ui.AFFAIRS)
+            self.assertEqual(street_ui.affairs_ready(self.frame, self.task), ready)
+
     def test_the_map_must_be_seen_before_it_is_touched(self):
         spot, area, percent = SPOTS[0], ('福荣区', 162, 50), ('探索度30.25%', 216, 90)
         panel = [('凶戾狼人', 1480, 61), ('爵区白日大道福荣区', 1504, 134)]
@@ -141,6 +147,45 @@ class ReadingTests(unittest.TestCase):
                        {1: ('领取奖励', 777, 776)}, {2: ('领取奖励', 1164, 500)}):
             self.words = [word for i, old in enumerate(window) if (word := change.get(i, old))]
             self.assertIsNone(street_ui.offer(self.frame, self.task), self.words)
+
+    def test_offer_binds_price_to_claim_button_and_ignores_reward_item_counts(self):
+        base = [('可消耗空闲行程领取对应的奖励，是否确认领取？', 960, 420), ('放弃领取', 777, 776), ('领取奖励', 1164, 776)]
+        # 奖励物品预览带的 x5 / x10 / x20000 不干扰按钮旁的有效标价。
+        for preview, price_word, expected in (
+            (('x5', 972, 612), ('x20', 1041, 776), 20),
+            (('x20000', 972, 612), ('×10', 1041, 776), 10),
+            (('x10', 972, 612), ('ｘ２０', 1041, 776), 20),
+            (('x5', 972, 612), ('X20', 1041, 776), 20),
+            (('x5', 972, 612), ('X10', 1041, 776), 10),
+        ):
+            self.words = [*base, price_word, preview]
+            self.assertEqual(street_ui.offer(self.frame, self.task), (expected, (1164, 776)), (preview, price_word))
+        self.words = [*base, ('X20', 1041, 776)]
+        self.assertEqual(street_ui.give_up(self.frame, self.task), (777, 776))
+        # 合并框「x20领取奖励」合法，但「x40领取奖励」或同时出现其他标价（含 ASCII 大写 X40）一律拒绝。
+        self.words = [base[0], base[1], ('x20领取奖励', 1100, 776), ('x5', 972, 612)]
+        self.assertEqual(street_ui.offer(self.frame, self.task), (20, (1100, 776)))
+        # 消费红线：按钮标价漏读时，绝不拿物品数量（y=612/650）或左侧按钮旁的 x10/x20 顶替，防止超额扣费！
+        for bad in (
+            [*base, ('x20', 972, 612)],
+            [*base, ('x20', 1041, 650)],
+            [*base, ('x10', 680, 776)],
+            [*base, ('x10', 945, 776)],
+            [*base, ('x10', 1010, 776), ('x20', 1050, 776)],
+            [*base, ('x40', 1041, 776), ('x20', 972, 612)],
+            [*base, ('X40', 1041, 776), ('x20', 972, 612)],
+            [*base, ('x200', 1041, 776)],
+            [*base, ('x0', 1041, 776)],
+            [*base, ('x020', 1041, 776)],
+            [base[0], base[1], ('x40领取奖励', 1100, 776)],
+            [base[0], base[1], ('X40领取奖励', 1100, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 776), ('x40', 1041, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 776), ('X40', 1041, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 650), ('x40', 1041, 776)],
+            [base[0], base[1], ('领取奖励', 1131, 776), ('x10', 945, 776)],
+        ):
+            self.words = bad
+            self.assertIsNone(street_ui.offer(self.frame, self.task), bad)
 
     def test_the_receipt_must_show_the_full_amount(self):
         for name, amount, paid in (('古董币', 'x20000', True), ('古董币', '×20,000', True), ('古董币', 'x10000', False),
@@ -199,6 +244,7 @@ class Street:
         self.pinned = False                 # 地图拖不动
         self.fights = self.rounds = 1
         self.beaten = False
+        self.slow = .6                      # 按 F 后过多久才弹出领奖窗口
         self.price, self.odd, self.silent, self.unpaid = 20, False, False, False    # 领奖要花多少；窗口和预想不一样；没显示到账；没扣
         self.told = -9.                     # 什么时候显示的到账，两秒就没了
         self.near_already = False           # 人比思维图钉离巡逻点近，游戏会再问一次
@@ -501,7 +547,8 @@ class Street:
         if found in self.things:
             self.gold.remove(found)
         elif found:
-            self.due = self.now+.6, 'odd' if self.odd else 'offer'
+            self.due = self.now+self.slow, 'odd' if self.odd else 'offer'
+            self.page = 'odd' if self.slow > 1 else self.page   # 等窗口时大世界的界面先收起来
 
     def hold(self, controller, buttons, seconds, guard, release_when=None):
         assert self.page in ('world', 'stance')
@@ -650,6 +697,7 @@ class Street:
             (street_ui, dict(mounted=lambda frame, task: False,
                              page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
                              ready=lambda frame, task, shown: frame.page == 'map' and self.panel == shown and self.now >= self.hazy,
+                             affairs_ready=lambda frame, task: frame.page == 'affairs' and self.now >= self.hazy,
                              balance=lambda frame, task, area=None: Balance(self.trips, self.cap) if frame.page == ('offer' if area else 'city') else None,
                              spot=lambda frame, task: self.panel if frame.page == 'map' else None,
                              tracked=lambda frame, task: self.panel == self.tracked if frame.page == 'map' and self.panel else None,
@@ -1584,6 +1632,77 @@ class FlowTests(Records):
             self.play(street)
         self.assertEqual(street.log, [])
 
+    def test_open_map_recovers_missing_panel_once_and_bounds_loops(self):
+        from src.daily_flow.failure import known_cause
+        # 1. 刚落在地图页但右侧没有选中巡逻点：按一次 Esc 退回万能事务再重进，恢复选中。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        with stage(street) as native:
+            self.assertEqual(self.hunter(street, native).open_map(), SPOTS[0])
+        self.assertEqual(street.log, ['esc', 'next'])
+
+        # 2. 重进后仍然没有选中巡逻点：有界停止并抛已登记原因。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        street.on_next = lambda _: setattr(street, 'page', 'map')
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点') as caught:
+            self.hunter(street, native).open_map()
+        self.assertEqual(known_cause(str(caught.exception)).kind, Kind.UNRECOGNIZED)
+        self.assertEqual(street.log, ['esc', 'next'])
+
+        # 3. 菜单与城中动向来回抖动：有界停止并抛已登记原因，不死循环。
+        street = Street(page='menu')
+        street.on_next = lambda _: setattr(street, 'page', 'city' if street.page == 'menu' else 'menu')
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '没有打开高危人员地图') as caught:
+            self.hunter(street, native).open_map()
+        self.assertEqual(known_cause(str(caught.exception)).kind, Kind.TIMEOUT)
+        self.assertEqual(len(street.log), 6)
+
+        # 4. open_city 从地图/万能事务按 Esc 退回城中动向，不报 KeyError 也不死循环。
+        street = Street(page='map')
+        with stage(street) as native:
+            self.hunter(street, native).open_city()
+        self.assertEqual((street.page, street.log), ('city', ['esc', 'esc']))
+
+    def test_open_map_never_sends_esc_if_page_changes_or_dims_during_wait(self):
+        for case, setup in (
+            ('unknown', lambda s: setattr(s, 'due', (1.0, 'unknown'))),
+            ('world', lambda s: setattr(s, 'due', (1.0, 'world'))),
+            ('menu', lambda s: setattr(s, 'due', (1.0, 'menu'))),
+            ('dimmed', lambda s: setattr(s, 'hazy', 999.0)),
+        ):
+            with self.subTest(case=case):
+                street = Street(tracked=SPOTS[0], page='map')
+                street.panel = None
+                setup(street)
+                with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点'):
+                    self.hunter(street, native).open_map()
+                self.assertEqual(street.log, [])
+
+        # 首次 Esc 发出后若地图变暗/被遮挡，重试门禁收紧，绝不再补按第二次 Esc。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        street.esc = lambda guard: (street.log.append('esc'), setattr(street, 'hazy', 999.0))
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点'):
+            self.hunter(street, native).open_map()
+        self.assertEqual(street.log, ['esc'])
+
+    def test_open_city_requires_a_lit_page_before_first_escape_and_retry(self):
+        for start in ('map', 'affairs'):
+            for after_first in (False, True):
+                with self.subTest(page=start, after_first=after_first):
+                    street = Street(page=start)
+                    if after_first:
+                        def obscure(guard):
+                            street.log.append('esc')
+                            street.hazy = 999.
+                        street.esc = obscure
+                    else:
+                        street.hazy = 999.
+                    with stage(street) as native, self.assertRaisesRegex(RuntimeError, '没有打开高危人员地图'):
+                        self.hunter(street, native).open_city()
+                    self.assertEqual(street.log, ['esc'] if after_first else [])
+
     def test_a_fight_that_is_not_over_goes_on(self):
         street = Street(wolf(SPOTS[0]))
         street.fights = street.rounds = 3
@@ -1631,6 +1750,14 @@ class FlowTests(Records):
         self.assertEqual(self.play(street, **{hunt.CLAIMS: 2}), end('空闲行程不到 20 点，不够领奖', 0, 0, 0))
         self.assertEqual(street.visited, [])
         self.assertEqual(self.play(Street(wolf(SPOTS[0])), **{hunt.LIMIT: 1}), end('已抓到设定的个数', 1, 1, 1))
+
+    def test_a_window_that_opens_late_is_still_claimed_without_another_press(self):
+        for slow in (7., 11.):
+            street = Street(wolf(SPOTS[0]))
+            street.slow = slow
+            with self.subTest(slow):
+                self.assertEqual(self.play(street, **{hunt.CLAIMS: 1}), end('已领到设定的次数', 1, 1, 1, 1))
+                self.assertEqual((street.log.count('f'), street.log.count('claim'), street.trips), (1, 1, 242))
 
     def test_a_window_that_looks_different_is_left_alone(self):
         street = Street(wolf(SPOTS[0]))

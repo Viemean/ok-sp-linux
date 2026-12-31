@@ -1,21 +1,14 @@
 """补足足迹前只读漫游列表。领取仍只看首屏。"""
 import re
+from unicodedata import normalize
 
 from src.daily import DONE, TODO, Item
 from src.daily_flow.modules.roam_paging import MAX_SCROLLS, SCROLL_POINT
-from src.daily_flow.modules.roam_reader import _footprint_total
+from src.daily_flow.modules.roam_reader import _footprint_bands, _footprint_total, _tick
 from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
 
 # 1080p 每格 18.4 像素，行距 168。每次留出重叠行，最多等 0.9 秒就能停稳。
 TICKS = 8
-
-
-def _tick(frame, y):
-    # 灰勾的两笔都应比上方的底色亮。只在满进度且足迹图标变暗时检查。
-    def light(x, dy):
-        return frame[y+dy-3:y+dy+4, x-3:x+4, :3].mean()
-    return all(light(x, dy) > light(x, dy-30) + 6
-               for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)))
 
 
 def read_rows(frame, ocr):
@@ -24,13 +17,8 @@ def read_rows(frame, ocr):
     import numpy as np
 
     red = frame[:, :, 2].astype('float32')
-    contrast = red[:, 1240:1290].max(1) - red[:, 1200:1230].mean(1)
-    lines = np.flatnonzero(contrast[287:862] > 32) + 287
     rows = []
-    for band in np.split(lines, np.flatnonzero(np.diff(lines) > 5) + 1):
-        if not 50 <= len(band) <= 64:
-            continue
-        y = int((band[0] + band[-1]) // 2)
+    for y, peak in _footprint_bands(red):
         if not 335 <= y <= 802:
             continue
 
@@ -42,19 +30,27 @@ def read_rows(frame, ocr):
 
         blocks = [crop(540, -46, 915, -12), crop(566, 26, 749, 60),
                   crop(1304, -20, 1380, 20), crop(1485, -21, 1599, 22)]
+        result = ocr.ocr(blocks, det=False)
+        items = result[0] if result else None
+        if not items or len(items) != 4:
+            continue
         name, progress, bonus, button = [
-            ''.join(text.split()) if score >= .90 else '' for text, score in ocr.ocr(blocks, det=False)[0]]
-        ratio = re.fullmatch(r'进度([0-9]+)/([1-9][0-9]*)', progress)
-        if not name or not ratio or not re.fullmatch(r'\+[1-9][0-9]{0,2}', bonus):
+            ''.join(normalize('NFKC', text).split()) if isinstance(text, str) and score >= .90 else ''
+            for text, score in items]
+        ratio = re.fullmatch(r'进度:?([0-9]+)/([1-9][0-9]*)', progress)
+        gain = re.fullmatch(r'-?\+([1-9][0-9]{0,2})', bonus)
+        if not name or not ratio or not gain:
             continue
         n, goal = map(int, ratio.groups())
-        if n == goal and contrast[band].max() < 125 and _tick(frame, y):
+        if n > goal:
+            continue
+        if n == goal and button in ('', DONE) and peak < 125 and _tick(frame, y):
             state, button = DONE, DONE
         elif n < goal and button in ('前往', '进行中'):
             state = TODO
         else:
             continue
-        rows.append(Item(name, f'{n}/{goal} · 足迹 {bonus}', button, state, '任务'))
+        rows.append(Item(name, f'{n}/{goal} · 足迹 +{gain[1]}', button, state, '任务'))
     return tuple(rows)
 
 
@@ -152,7 +148,8 @@ def scan(reader, total, enough):
 
     old = reader.read_page
     try:
-        with PlayerInput() as person:
+        target = driver.native.target if getattr(driver.native, 'is_background', False) is True else None
+        with PlayerInput(foreground_target=target) as person:
             reader.read_page = page
             return collect(read, scroll, enough)
     except _Unreadable:

@@ -49,13 +49,13 @@ class TravelTest(TestCase):
         area[:] = tile
         return area
 
-    def read(self, frame, navigable=False, *, target=run.EXERCISE, landing=False):
+    def read(self, frame, navigable=False, *, target=run.EXERCISE, landing=False, leaving=False):
         template_scale._learned.clear()
         image = resolution.normalize_frame(cv2.resize(frame, self.native.size, interpolation=cv2.INTER_CUBIC))
         session = run.open_session(self.task, self.native, self.lease, target=target,
                                    settings=lambda: None, navigable=navigable)
         with patch.object(run, 'read_frame', lambda *a: image):
-            return session.sample(landing=landing)
+            return session.sample(landing=landing, leaving=leaving)
 
     def travel(self):
         self.frame[961:1013, 1420:1838] = 174, 210, 228
@@ -172,6 +172,73 @@ class TravelTest(TestCase):
         self.plant('start')
         self.assertEqual(read(), 'open_prompt')
 
+    def test_catalog_heading_ocr_fallback_reaches_open_session_sample(self):
+        """页头模板漏检时，open_session().sample() 共用页头补读；保留诊断与地图/HUD 分流。"""
+        self.frame[440:480, 810:905] = 240
+        for name in ('heading', 'book', 'catalog_price', 'go', 'prep_entry'):
+            self.plant(name)
+        self.plant('catalog_active', 392)
+
+        heading_calls, heading_text = [], ['·历练']
+
+        def ocr(frame, **kw):
+            if frame.shape[:2] == (108*3, 224*3):
+                heading_calls.append(frame.shape[:2])
+                return [SimpleNamespace(name=heading_text[0], x=260, y=140, width=120, height=40)]
+            return []
+
+        self.task.ocr = ocr
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 0))
+
+        # 抹掉 heading 模板但保持「历练」页签亮底：经 open_session().sample() 及 leaving=True 均可达且只读一次页头 OCR。
+        self.plant('heading')[:] = 200
+        self.frame[225:255, 540:600] = 200
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 1))
+        heading_calls.clear()
+        view = self.read(self.frame, navigable=True, leaving=True)
+        self.assertEqual((view.page, view.point, len(heading_calls)), ('list', (872, 458), 1))
+
+        # 页头 OCR 命中但分类/卡片缺失时，保留原失败诊断。
+        saved = self.frame.copy()
+        self.plant('catalog_active', 392)[:] = 44
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual(view.page, 'unknown')
+        self.assertIn('分类', view.detail)
+        self.frame = saved
+
+        # 弹窗、非「历练」文本与暗底均拦截。
+        with_notice = self.frame.copy()
+        self.plant('notice')
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'unknown')
+        self.frame = with_notice
+
+        heading_text[0] = '日常历练'
+        view = self.read(self.frame, navigable=True)
+        self.assertEqual((view.page, view.detail), ('unknown', ''))
+
+        heading_calls.clear()
+        heading_text[0] = '历练'
+        self.frame[225:255, 540:600] = 44
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'unknown')
+        self.assertEqual(heading_calls, [])
+
+        # 地图与大世界 HUD（含行装直达 landing）在页头区高亮时仍按原分流，不触发页头 OCR。
+        self.frame[:] = 44
+        self.frame[225:255, 540:600] = 200
+        self.travel()
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'travel')
+        self.assertEqual(heading_calls, [])
+
+        self.frame[:] = 44
+        self.frame[225:255, 540:600] = 200
+        self.plant('hud_h')
+        self.plant('gate')
+        self.assertEqual(self.read(self.frame, navigable=True).page, 'gate_walk')
+        self.assertEqual(self.read(self.frame, navigable=True, target='督察的管制', landing=True).page, 'gate_walk')
+        self.assertEqual(heading_calls, [])
+
     def test_prompt_needs_both_parts_even_when_the_gate_is_behind_it(self):
         self.plant('hud_h')
         self.assertIn('入口', self.read(self.frame).detail)
@@ -246,7 +313,7 @@ class EntranceTest(TestCase):
                 self.assertRaisesRegex(RuntimeError, '没看到开启历练') as stopped:
             run.execute(self.task, native, None, self.journal,
                         lambda _: run.Scene('gate_walk'), lambda: None)
-        self.assertEqual(actions, [(('w',), 18*.12)])
+        self.assertEqual(actions, [(('w',), 18*.12), (('s',), 1.2)])     # 走满了没看到提示，只往回退一次
         self.assertEqual(self.log['历练导航'], str(stopped.exception))
         self.assertIsNotNone(known_cause(str(stopped.exception)))
 
@@ -257,3 +324,104 @@ class EntranceTest(TestCase):
             training_nav.prepare(self.task, None, None, None, lambda: view, lambda: None)
         self.assertEqual(self.log['历练导航'], str(stopped.exception))
         self.assertIsNotNone(known_cause(str(stopped.exception)))
+
+
+class TargetGateTest(TestCase):
+    def setUp(self):
+        self.frame = np.zeros((1080, 1920, 3), np.uint8)
+        self.task = SimpleNamespace(ocr=lambda **kw: [])
+
+    def _gate_hit(self, name, *args):
+        return (335, 54) if name == 'hud_h' else None
+
+    def test_gate_accepts_unique_target_category_and_rejects_other_dungeons(self):
+        from src.daily import Word
+        from src.daily_flow.modules import training_catalog, training_targets as tt
+
+        target = '燃烧实验'
+        good_cases = (
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索')],
+            [SimpleNamespace(text='潜质探索'), SimpleNamespace(text='燃烧实验')],
+            [SimpleNamespace(text='燃烧实验潜质探索')],
+            [SimpleNamespace(text='燃烧'), SimpleNamespace(text='实验'), SimpleNamespace(text='潜质'), SimpleNamespace(text='探索')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='12m')],
+            [SimpleNamespace(text='路人'), SimpleNamespace(text='◆燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='8m')],
+            [Word('实验', .46, .320), Word('燃烧', .42, .322), Word('潜质探索', .44, .360)],
+        )
+        for words in good_cases:
+            with self.subTest(good=words), patch.object(tt, '_read', return_value=words):
+                self.assertEqual(tt.recognize(self.frame, self.task, self._gate_hit, target), tt.Scene('gate_walk'))
+
+        bad_cases = (
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='凝结实验'), SimpleNamespace(text='潜质探索')],
+            [SimpleNamespace(text='凝结实验'), SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='动机分析'), SimpleNamespace(text='日常筹备')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='永恒与瞬息')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='重案回顾')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='日常筹备')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='凝结'), SimpleNamespace(text='实验')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='凝结'), SimpleNamespace(text='·'), SimpleNamespace(text='实验')],
+            [Word('燃烧实验', .40, .32), Word('潜质探索', .40, .36), Word('实验', .52, .32), Word('凝结', .48, .32)],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='燃烧实验')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='潜质探索'), SimpleNamespace(text='潜质探索')],
+            [SimpleNamespace(text='燃烧实验')],
+            [SimpleNamespace(text='潜质探索')],
+            [SimpleNamespace(text='燃烧实验'), SimpleNamespace(text='日常筹备')],
+            [SimpleNamespace(text='燃烧实'), SimpleNamespace(text='潜质探索')],
+        )
+        for words in bad_cases:
+            with self.subTest(bad=words), patch.object(tt, '_read', return_value=words):
+                view = tt.recognize(self.frame, self.task, self._gate_hit, target)
+                self.assertEqual(view.page, 'unknown')
+                self.assertEqual(view.detail, '没认出入口的副本名或分类')
+
+        # 全量 20 个副本：自身+分类双向无冲突，混入任意其他副本（含周本永恒与瞬息）或其他分类均拒绝。
+        all_dungeons = tuple(name for names in training_catalog.GROUPS.values() for name in names)
+        all_groups = tuple(training_catalog.GROUPS)
+        for name in tt.TARGETS:
+            group = training_catalog.category(name)
+            self.assertTrue(tt._gate_matches((name, group), name))
+            self.assertTrue(tt._gate_matches((group, name), name))
+            for other in all_dungeons:
+                if other != name:
+                    self.assertFalse(tt._gate_matches((name, group, other), name))
+            for other_group in all_groups:
+                if other_group != group:
+                    self.assertFalse(tt._gate_matches((name, group, other_group), name))
+
+    def test_map_sidebar_accepts_split_or_icon_speck_and_keeps_privacy_and_rejection(self):
+        from src.daily_flow.modules import training_targets as tt
+
+        def hit(name, *args):
+            return (1600, 980) if name == 'training_travel_cost' else None
+
+        with patch.object(tt, '_button', return_value=((1600, 980), '')):
+            for words in (
+                [SimpleNamespace(text='动机分析')],
+                [SimpleNamespace(text='动机'), SimpleNamespace(text='分析')],
+                [SimpleNamespace(text='·动机分析')],
+                [SimpleNamespace(text='「动机分析」')],
+                [SimpleNamespace(text='◆'), SimpleNamespace(text='动机'), SimpleNamespace(text='分析')],
+            ):
+                with self.subTest(good=words), patch.object(tt, '_read', return_value=words):
+                    self.assertEqual(tt.recognize(self.frame, self.task, hit, '动机分析'), tt.Scene('travel', (1600, 980)))
+
+            with patch.object(tt, '_read', return_value=[SimpleNamespace(text='实战锻')]):
+                partial = tt.recognize(self.frame, self.task, hit, '实战锻炼')
+                self.assertEqual(partial.page, 'unknown')
+                self.assertEqual(partial.detail, '没认出副本名，只读到「实战锻」')
+                self.assertEqual(known_cause(f'未确认所选历练支持直接快速移动，未执行跑图或追踪（{partial.detail}）').kind,
+                                 Kind.UNRECOGNIZED)
+
+            for bad in (
+                [SimpleNamespace(text='无关文字')],
+                [SimpleNamespace(text='实战锻炼'), SimpleNamespace(text='动机分析')],
+                [SimpleNamespace(text='实战锻炼动机分析')],
+                [SimpleNamespace(text='实战锻炼未解锁')],
+                [SimpleNamespace(text='前往实战锻炼')],
+                [SimpleNamespace(text='实战锻炼2')],
+            ):
+                with self.subTest(bad=bad), patch.object(tt, '_read', return_value=bad):
+                    view = tt.recognize(self.frame, self.task, hit, '实战锻炼')
+                    self.assertEqual(view.page, 'unknown')
+                    self.assertEqual(view.detail, '没认出副本名')

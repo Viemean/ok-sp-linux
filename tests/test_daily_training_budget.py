@@ -1,6 +1,6 @@
 """#142 一键日常历练不设场数：按实际余额、领取倍率、剩余预算和预留精力逐场续战。
 
-用替身 execute 模拟每场的入场余额与结算回执，只验证续战决策；不连接游戏、不发输入。
+续战决策用替身 execute 模拟余额与回执，组间导航保留真实 execute。均不连接游戏、不发真实输入。
 """
 from types import SimpleNamespace
 from unittest import TestCase, skipIf
@@ -245,6 +245,79 @@ class PlanGame:
 
 
 @skipIf(tr is None, '需要 NumPy')
+class AllGroupHandoffTests(TestCase):
+    """保留实际分组、导航、单场执行和领取核验，复用独立历练队列的合成画面。"""
+
+    def play(self, *, start='world', exit_page='open_prompt', interrupted=None):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from src.daily_flow.journal import ActionJournal
+        from tests.test_training_queue import A, B, FakeGame
+
+        test_daily_training.DailyTrainingTests.setUp(self)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.journal = self.gateway.journal = ActionJournal(folder/'pending.json', folder/'legacy.txt')
+        self.task._daily_simple_confirmed = True
+        self.task.config.update({tr.ALLOW: True, cp.GOAL: False, cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                                 cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((A, B))})
+
+        def after_input(game, name):
+            if name == 'training_result' and game.target == A:
+                game.state = tr.Scene(exit_page)
+
+        game = FakeGame(self, energy=60, hook=after_input)
+        game.state = tr.Scene(start)
+        self.task.sleep = game.sleep
+        self.native.click_client, self.native.activity_keys = game.click, game.keys
+        self.native.send_reward_esc, self.native.send_reward_point = game.esc, game.point
+
+        def session(*args, auto_rate, **kwargs):
+            self.assertTrue(auto_rate)
+            active = game.open_session(*args, **kwargs)
+            if game.target == B and interrupted == 'unknown':
+                game.state = tr.Scene()
+            if game.target == B and interrupted == 'revoked':
+                self.task.config[tr.ALLOW] = False
+            return active
+
+        with acquire_window_lease() as lease, patch.object(tr, 'open_session', session), \
+                patch.object(tr.combat, 'run_combat', game.combat), patch.object(tr, 'monotonic', game.clock), \
+                patch.object(daily_training.training_nav, 'monotonic', game.clock), \
+                patch.object(daily_training.training_return, 'back', return_value=None), \
+                patch.object(daily_training, '_back_in_world', return_value=True):
+            result = daily_training.DailyTrainingAll((A, B)).run(self.task, lease, self.gateway)
+        return game, result
+
+    def test_all_changes_group_via_list_after_verified_exit(self):
+        from tests.test_training_queue import A, B
+        for page in ('open_prompt', 'gate_walk', 'world'):
+            with self.subTest(page=page):
+                game, result = self.play(exit_page=page)
+                self.assertEqual(result.status, ModuleStatus.COMPLETED, result.note)
+                self.assertEqual([move for target, move in game.moves if target == B][:4],
+                                 ['esc', 'roam_entry', 'training_list', 'training_travel'])
+                self.assertEqual(game.claims, {A: 1, B: 1})
+                self.assertEqual((game.energy, result.verified_actions), (0, 2))
+
+    def test_all_first_group_does_not_take_over_an_existing_gate(self):
+        for page in ('open_prompt', 'gate_walk'):
+            with self.subTest(page=page):
+                game, result = self.play(start=page)
+                self.assertFalse(game.moves)
+                self.assertEqual((game.energy, result.actions), (60, 0))
+
+    def test_unknown_or_revoked_before_second_group_sends_nothing(self):
+        from tests.test_training_queue import A, B
+        for interruption in ('unknown', 'revoked'):
+            with self.subTest(interruption=interruption):
+                game, result = self.play(interrupted=interruption)
+                self.assertNotEqual(result.status, ModuleStatus.COMPLETED)
+                self.assertFalse([move for target, move in game.moves if target == B])
+                self.assertEqual(game.claims, {A: 1})
+                self.assertEqual((game.energy, result.verified_actions), (30, 1))
+
+
+@skipIf(tr is None, '需要 NumPy')
 class DailyPlanExecutorTests(TestCase):
     """新消耗计划的两个执行器接入训练入口：清单换算成逐场固定扣费，正常上限和异常回执分别收口。"""
 
@@ -465,9 +538,24 @@ class DailyPlanExecutorTests(TestCase):
                          (ModuleStatus.UNCERTAIN, 1, 2))
         self.assertFalse(result.returned_home)
 
+        self.assertIn('计划上限 90 精力，已核验结算 1 场，共 30 精力', result.note)
+        self.assertIn('各场领奖前精力依次为 150，另有 1 场未核实费用', result.note)
+
+    def test_duplicate_receipt_is_reported_only_once(self):
+        class RepeatedReceipt(PlanGame):
+            def execute(self, *args, receipt, **kwargs):
+                note = super().execute(*args, receipt=receipt, **kwargs)
+                receipt.later_rounds.append(receipt)
+                return note
+
+        _, _, _, result = self.play(RepeatedReceipt(150), entries=(('凶手的执意', 30),))
+        self.assertEqual((result.actions, result.verified_actions), (1, 1))
+        self.assertIn('已核验结算 1 场，共 30 精力，各场领奖前精力依次为 150。', result.note)
+
     def test_all_executor_distributes_actual_energy_across_groups(self):
         targets = ('资金筹集', '凶手的执意')
         module, game, seen, result = self.play(PlanGame(170), targets=targets)
+        self.assertIn('初始分配 150 精力，已核验结算 3 场，共 150 精力，各场领奖前精力依次为 170、110、80。', result.note)
         self.assertEqual(seen[0]['all_plan_targets'], targets)
         self.assertIs(seen[0]['potions'], module.potions)
         self.assertIsNone(seen[1]['potions'])
@@ -533,6 +621,7 @@ class DailyPlanSkipReturnTests(TestCase):
         self.assertFalse(result.returned_home)
         self.assertFalse(result.returned_menu)
         self.assertIn('未确认返回', result.note)
+        self.assertIn('已核验结算 2 场，共 60 精力', result.note)
         self.assertEqual(result.verified_actions, 2)  # 已核验的第一副本仍然计入
 
     def test_all_later_group_skip_verifies_world_return(self):

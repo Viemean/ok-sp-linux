@@ -1,6 +1,7 @@
 """一键日常的足迹设置、补法选择和总览建议。"""
 from dataclasses import dataclass
 import re
+from unicodedata import normalize
 
 from src.daily import DONE as OBS_DONE, READY as OBS_READY, ROAM as OBS_ROAM, TODO as OBS_TODO, UNKNOWN as OBS_UNKNOWN
 from src.daily_flow.daily_plan import TIERS
@@ -18,11 +19,23 @@ DESCRIPTIONS = {
 }
 NAMES = {
     WOLF: r'揭发并击败敌人([1-9][0-9]*)次',
-    HOTEL: r'通关([1-9][0-9]*)次希尔伯特旅馆',
+    HOTEL: r'通关([1-9][0-9]*)次(?:「希尔伯特旅馆」|希尔伯特旅馆)',
     IDLE: r'累计消耗([1-9][0-9]*)点空闲行程',
     ENERGY: r'累计消耗([1-9][0-9]*)点精力',
 }
+_NAME_TRIM = '。．.、，,·•：:;；!！?？'
 TARGET_POINTS = max(TIERS)
+
+
+def _clean_name(name):
+    return ''.join(normalize('NFKC', str(name or '')).split()).strip(_NAME_TRIM)
+
+
+def _match_task(cleaned):
+    for key, pattern in NAMES.items():
+        if match := re.fullmatch(pattern, cleaned):
+            return key, int(match[1])
+    return None, None
 
 
 def enabled(config):
@@ -67,10 +80,9 @@ def step(item):
     if not value:
         return None
     current, goal, points = map(int, value.groups())
-    for key, pattern in NAMES.items():
-        match = re.fullmatch(pattern, item.name)
-        if match and int(match[1]) == goal and current < goal:
-            return Step(key, goal-current, points)
+    key, target = _match_task(_clean_name(item.name))
+    if key and target == goal and current < goal:
+        return Step(key, goal-current, points)
 
 
 def choose(total, steps):
@@ -109,12 +121,13 @@ _SWITCH_NOTE = '在一键日常的「城中漫游/足迹」下打开「足迹自
 
 
 def _suggestion(name):
-    for key, pattern in NAMES.items():
-        if re.fullmatch(pattern, name):
-            return f'{LABELS[key]}（打开「{key}」）'
-    if '房产证券' in name or '城市地产' in name:
+    cleaned = _clean_name(name)
+    key, _ = _match_task(cleaned)
+    if key:
+        return f'{LABELS[key]}（打开「{key}」）'
+    if '房产证券' in cleaned or '城市地产' in cleaned:
         return '优先免费项：城市地产'
-    if '送出' in name and '礼物' in name:
+    if '送出' in cleaned and '礼物' in cleaned:
         return '每日送礼（只用库存时关闭自动购买）'
 
 

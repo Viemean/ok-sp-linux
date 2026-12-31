@@ -245,6 +245,7 @@ class HotelFlowTests(unittest.TestCase):
                          hotel.hotel_special.SHOP_PAGE if f[0]=='shop' else
                          '非免费，停止' if f[0]=='paid' else
                          hotel.hotel_special.MODALS['住宿激励'] if f[0]=='popup' else
+                         hotel.hotel_special.TUTORIAL_STOP if f[0]=='hotel_tutorial' else
                          hotel.hotel_special.SOUVENIR_STOP if f[0].startswith('souvenir') else None),
             patch.object(hotel.hotel_special, 'free_souvenir', side_effect=lambda f,*a,**kw:
                          {'souvenir':('选择纪念品',(516,580)), 'souvenir_ok':('确认纪念品',(1638,989))}.get(f[0])),
@@ -923,19 +924,10 @@ class HotelFlowTests(unittest.TestCase):
     def test_second_buff_group_not_blocked_when_first_group_has_unknown_catalog_card(self):
         raw_one = ('未知新卡甲', '未知新卡乙', '未知新卡丙')
         raw_two = ('地窖新酒', '锋利的兵刃', '须臾繁华')
-        raw_seq = iter([raw_one, raw_one, raw_one, raw_two, raw_two])
         scenes = [scene('start', (5, 12), 'I')] + [
             scene(k) for k in ('l', 'lc', 'lc', 'unknown', 'l', 'lc', 'l2', 'lc2', 'l2', 'lc2', 'paid')
         ]
-        orig_group = hotel.hotel_cards.group_names
-
-        def fake_group(frame, task, kind):
-            names = orig_group(frame, task, kind)
-            return None if names == ('甲', '乙', '丙') else names
-
-        with patch.object(hotel.hotel_cards, 'group_names', side_effect=fake_group), \
-                patch.object(hotel.hotel_cards, 'card_names', side_effect=lambda *_a: next(raw_seq, raw_two)):
-            _, act = self.simulate(scenes)
+        _, act = self.simulate(scenes, card_names=lambda f, t, k: raw_two if f[0].endswith('2') else raw_one)
         self.assertEqual(act, ['f'] + ['2', 'f'] * 2)
 
     def test_reward_line_alone_does_not_mark_elite_room_won_without_combat(self):
@@ -2632,3 +2624,173 @@ class HotelFlowTests(unittest.TestCase):
                 self.assertTrue(task._hotel_refresh_page_blocked)
                 self.assertIn('key:1', clicks)
                 self.assertIsNone(pending)
+
+    def test_exit_visible_passes_ahead_and_rejects_next_or_unrelated_room_counter(self):
+        """选门提示被门标压住导致 DoorEyes._here 失败时，靠 ahead+counter 核对当前房号，但拒收下一间或无关房号。"""
+        from src.daily_flow.modules import hotel_sight
+        from src.daily_flow.modules.hotel_sight import DoorEyes as RealDoorEyes
+        from tests import test_hotel_sight as sight_samples
+
+        occluded_bgra = np.dstack([sight_samples.view(number='4', prompt=False),
+                                   np.full((1080, 1920, 1), 255, dtype=np.uint8)])
+
+        class FrameScene(np.ndarray):
+            def __getitem__(self, key):
+                if key in (0, 1) or key == slice(1, None):
+                    return ('blind', (4, 12), 'I')[key]
+                return np.asarray(self)[key]
+
+        blind_frame = occluded_bgra.view(FrameScene)
+
+        # 用真实的 DoorEyes 直接驱动 exit_visible 路径验证四种 counter 读数：当前房(4,12)、下一间(5,12)、无关房(9,12)、None
+        for counter_val, should_walk in (((4, 12), True), ((5, 12), False), ((9, 12), False), (None, False)):
+            with self.subTest(counter=counter_val):
+                seen_ahead = []
+
+                def real_eyes(capture, task, kind=None, ahead=None, shop=None):
+                    if kind is None and ahead is not None:
+                        seen_ahead.append(True)
+                        return RealDoorEyes(capture, task, kind=kind, clock=lambda: 1., ahead=ahead, shop=shop)
+                    see = lambda door=None: Look(1., 1, here=False, full=door is None)
+                    see.shop = False
+                    return see
+
+                real_run_hotel = hotel.run_hotel
+
+                def run_with_real_eyes(*args, **kwargs):
+                    with patch.object(hotel, 'DoorEyes', side_effect=real_eyes), \
+                            patch.object(hotel.hotel_door, 'counter', return_value=counter_val), \
+                            patch.object(hotel_sight, 'counter', return_value=counter_val):
+                        return real_run_hotel(*args, **kwargs)
+
+                with patch.object(self, 'ocr', lambda **kw: (), create=True), \
+                        patch.object(hotel, 'QUIET_SECONDS', 0.), \
+                        patch.object(hotel, 'run_hotel', side_effect=run_with_real_eyes):
+                    _, actions = self.simulate([scene('start', (4, 12), 'I'), scene('battle'),
+                                                scene('c'), scene('cc'), blind_frame, blind_frame, scene('paid')])
+                self.assertTrue(seen_ahead)
+                self.assertEqual('w' in actions, should_walk)
+
+    def test_second_buff_group_with_unknown_catalog_cards_proceeds_immediately(self):
+        """第二组增益含词库未收录新卡时，用原始标题区分新组，不等 GROUP_WAIT。"""
+        first = ('地窖新酒', '锋利的兵刃', '须臾繁华')
+        second = ('星辉微光', '霜刃契约', '极光之镜')
+        scenes = [scene('start', (5, 12), 'I')] + [
+            scene(k) for k in ('l', 'lc', 'unknown', 'l2', 'lc2', 'paid')
+        ]
+        _, actions = self.simulate(scenes, card_names=lambda f, t, k: second if f[0].endswith('2') else first)
+        self.assertEqual(actions, ['f', '2', 'f', '2', 'f'])
+        self.assertEqual(self.logs, [])
+        self.assertLess(self.sent_at[3] - self.sent_at[2], hotel.GROUP_WAIT)
+
+    def test_raw_card_fallback_rejects_same_group_alias_jitter_and_garbage(self):
+        """防误放行红线：同组别名/标点变体、2张卡单字 OCR 抖动、纯数字/LV 噪声绝不可误判为新一组。"""
+        # 1. HotelProgress._other_group 双向拒收未收录单字抖动（clean->noisy 与 noisy->clean），放行真正不同的新赛季牌
+        r = HotelProgress()
+        r.buff_groups['催化剂'] = [('绿铜矿', '猫眼晶', '发烟硫')]
+        self.assertFalse(r.new_buff_group('催化剂', ('绿铜石', '猫眼品', '发烟硫'), left=True))
+        self.assertFalse(r.new_buff_group('催化剂', ('绿铜石', '猫眼品', '发烟流'), left=True))
+        self.assertFalse(r.new_buff_group('催化剂', ('斑铜矿', '猫眼品', '发烟硫'), left=True))
+        self.assertTrue(r.new_buff_group('催化剂', ('星辉微光', '霜刃契约', '发烟硫'), left=False))
+        r.buff_groups['催化剂'] = [('绿铜石', '猫眼品', '发烟硫')]
+        self.assertFalse(r.new_buff_group('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), left=False))
+        self.assertFalse(r.new_buff_group('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), left=True))
+        r.buff_groups['催化剂'] = [('绿铜矿', '猫眼晶', '发烟硫')]
+        self.assertTrue(r.new_buff_group('催化剂', ('斑铜矿', '熔融硫', '发烟硫'), left=False))
+
+        # 2. 同页别名+标点混杂+单字截断 / 双卡单字抖动 / 噪声词均不得触发第二次选牌
+        for kind, first, noisy in (
+                ('礼宾卡', ('刻录唱片', '手抄本·异常', '齿轮咬合'), ('烧录唱片', '手抄本•异常', '齿轮咬')),
+                ('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), ('绿铜石', '猫眼品', '发烟硫')),
+                ('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), ('12', '34', '56')),
+                ('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), ('LV1', 'LV2', 'LV3')),
+                ('催化剂', ('绿铜矿', '猫眼晶', '发烟硫'), ('···', '---', '...')),
+        ):
+            with self.subTest(kind=kind, noisy=noisy):
+                sel, conf, sel2 = ('l', 'lc', 'l2') if kind == '礼宾卡' else ('c', 'cc', 'c2')
+                scenes = [scene('start', (5, 12), 'I')] + [scene(k) for k in (sel, conf, 'unknown', sel2, 'paid')]
+                _, actions = self.simulate(scenes, card_names=lambda f, t, k, a=first, b=noisy:
+                                           b if f[0].endswith('2') else a)
+                self.assertEqual(actions, ['f', '2', 'f'])
+
+        # 3. 确认帧受选中高亮影响出现单字 OCR 抖动时，不得卡死确认，且保留已读到的精确词库牌名（不降级）
+        for case_name, selected_names, glow_names in (
+                ('已知牌单字抖动', ('绿铜矿', '猫眼晶', '发烟硫'), ('绿铜矿', '猫眼品', '发烟硫')),
+                ('未收录牌单字漏读', ('未知新卡甲', '未知新卡乙', '未知新卡丙'), ('未知新卡甲', '未知新卡', '未知新卡丙')),
+        ):
+            with self.subTest(case_name=case_name):
+                scenes = [scene('start', (5, 12), 'I'), scene('c'), scene('cc'), scene('unknown'), scene('c2'), scene('paid')]
+                _, actions = self.simulate(
+                    scenes,
+                    card_names=lambda f, t, k, s=selected_names, g=glow_names: (
+                        g if f[0] == 'cc' else s
+                    ),
+                )
+                self.assertEqual(actions, ['f', '2', 'f'])
+        # 已知牌在确认帧发生单字抖动后，仍保留精确词库名：后续换 1 张已知牌（left=True）应立即放行
+        scenes = [scene('start', (5, 12), 'I'), scene('c'), scene('cc'), scene('unknown'), scene('c2'), scene('cc2'), scene('paid')]
+        _, actions = self.simulate(
+            scenes,
+            card_names=lambda f, t, k: (
+                ('绿铜矿', '猫眼品', '发烟硫') if f[0] == 'cc' else
+                ('蛇石灰', '猫眼晶', '发烟硫') if f[0].endswith('2') else
+                ('绿铜矿', '猫眼晶', '发烟硫')
+            ),
+        )
+        self.assertEqual(actions, ['f', '2', 'f', '2', 'f'])
+        self.assertEqual(self.logs, [])
+
+        # 4. 确认前若未收录新卡牌面已切到另一组，不得在旧选择上补按确认
+        scenes = [scene('start', (5, 12), 'I'), scene('l'), scene('lc2'), scene('paid')]
+        _, actions = self.simulate(
+            scenes,
+            card_names=lambda f, t, k: ('星辉微光', '霜刃契约', '极光之镜') if f[0] == 'lc2' else ('未知新卡甲', '未知新卡乙', '未知新卡丙'),
+        )
+        self.assertEqual(actions, ['f', '2'])
+
+    def test_first_run_tutorial_stops_immediately_after_checkin_and_on_cards(self):
+        """登记入住后弹出旅馆教学框、直接停在教学框上，或选卡页出现首次聚光引导时，两帧确认后立即停手且不发送后续按键。"""
+        # 1. 登记入住后仅提供 2 帧教学框：第 2 帧立即停手，不再空等 70s 报「已点击登记入住，未核实房间进度」
+        stop_msg, actions = self.simulate(
+            [scene('register')] * 10 + [scene('hotel_tutorial')] * 2,
+            count=1,
+        )
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, ['hotel_登记入住难度I'])
+        self.assertEqual(len(self.taken), 12)
+        self.assertLess(self.taken[-1], 5)
+
+        # 2. 直接在教学框上启动（尚未登记、尚无房号）：因属于 HOTEL_PAGES，同样 2 帧立即停手
+        stop_msg, actions = self.simulate([scene('hotel_tutorial')] * 2, count=1)
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, [])
+        self.assertEqual(len(self.taken), 2)
+
+        # 3. 催化剂选卡页被首次聚光引导遮挡时，仅 2 帧即停手且不按 1/2/3 选卡
+        with (patch.object(hotel.hotel_cards, 'picking', side_effect=lambda f, t: '催化剂' if f[0] == 'c' else None),
+              patch.object(hotel.hotel_special, 'tutorial_stop',
+                           side_effect=lambda f, t, **kw: hotel.hotel_special.TUTORIAL_STOP if f[0] == 'c' else None)):
+            stop_msg, actions = self.simulate([scene('start', (1, 8), 'I')] * 5 + [scene('c')] * 2, count=1)
+        self.assertEqual(stop_msg, hotel.hotel_special.TUTORIAL_STOP)
+        self.assertEqual(actions, ['f'])
+        self.assertEqual(len(self.taken), 7)
+
+        # 4. 选卡页同帧同时命中聚光引导与消费/终止高危弹窗时，高危弹窗优先级严格高于教学引导
+        for modal_key in ('住宿激励', '客房寻珍'):
+            expected = hotel.hotel_special.MODALS[modal_key]
+            with self.subTest(modal=modal_key):
+                real_run = hotel.run_hotel
+
+                def run_with_modal(*a, exp=expected, **kw):
+                    with patch.object(hotel.hotel_special, 'stop_reason',
+                                      side_effect=lambda f, t: exp if f[0] == 'c' else None):
+                        return real_run(*a, **kw)
+
+                with (patch.object(hotel.hotel_cards, 'picking', side_effect=lambda f, t: '催化剂' if f[0] == 'c' else None),
+                      patch.object(hotel.hotel_special, 'tutorial_stop',
+                                   side_effect=lambda f, t, **kw: hotel.hotel_special.TUTORIAL_STOP if f[0] == 'c' else None),
+                      patch.object(hotel, 'run_hotel', side_effect=run_with_modal)):
+                    stop_msg, actions = self.simulate([scene('start', (1, 8), 'I')] * 5 + [scene('c')] * 2, count=1)
+                self.assertEqual(stop_msg, expected)
+                self.assertEqual(actions, ['f'])
+                self.assertEqual(len(self.taken), 7)

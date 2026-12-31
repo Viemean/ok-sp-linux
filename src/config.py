@@ -4,7 +4,7 @@ import re
 
 from src import task_registry as registry
 
-VERSION = 'v0.0.42'
+VERSION = 'v0.0.43'
 # 仅在 Mirror酱分配并核实资源 ID 后启用 OK 原生更新源。
 MIRRORCHYAN_RID = 'Xicheng-Z_ok-sp'
 
@@ -26,6 +26,8 @@ def blur_area(width, height):
 
 MANUAL_TASKS = registry.entries(registry.MANUAL)
 PAGE_TASKS = registry.entries(registry.PAGE)
+# 保留包括抽卡专页在内的已有任务编号。新手动任务可以登记在专页之后。
+ONETIME_TASKS = tuple(t.entry for t in registry.TASKS.values() if t.kind in (registry.MANUAL, registry.PAGE))
 ASSIST_TASKS = registry.entries(registry.ASSIST)
 TOOL_TASKS = registry.entries(registry.TOOL)
 BACKGROUND_TASKS = registry.entries(registry.BACKGROUND)
@@ -71,7 +73,7 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
         'about': 'QQ 交流群 698130590\n基于 ok-script（Copyright 2026 ok-oldking）\nhttps://github.com/ok-oldking/ok-script',
         'links': {'default': {'github': 'https://github.com/Viemean/ok-sp-linux'}},
         'git_update': {'upstream_url': 'https://github.com/Viemean/ok-sp-linux.git'},
-        'onetime_tasks': [list(item) for item in (TOOL_TASKS if diagnostics else MANUAL_TASKS + PAGE_TASKS)],
+        'onetime_tasks': [list(item) for item in (TOOL_TASKS if diagnostics else ONETIME_TASKS)],
         'trigger_tasks': [list(item) for item in (BACKGROUND_TASKS if diagnostics else BACKGROUND_TASKS + ASSIST_TASKS)],
     }
 

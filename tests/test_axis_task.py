@@ -920,6 +920,51 @@ class WheelTests(unittest.TestCase):
         self.assertTrue(team_wheel.charged(self.frame(disc=(110, 170, 210))))
         self.assertFalse(team_wheel.charged(self.frame()))
         self.assertFalse(team_wheel.charged(self.frame(disc=(230, 230, 235))))  # 白光
+        self.assertFalse(team_wheel.charged(self.frame(disc=(10, 40, 55))))     # 暗色暖光/棕色背景
+        self.assertFalse(team_wheel.charged(self.frame(disc=(30, 75, 100))))
+
+    def test_one_dipped_reserve_badge_is_tolerated_with_clear_margin(self):
+        frame = self.frame(2, 3, 4)
+        for scores, members, expected in (
+                ({1: .30, 2: .92, 3: .91, 4: .66}, 4, 1),   # 4 人队 1 名后台跌入 [0.60, 0.75)
+                ({1: .30, 2: .92, 3: .66}, 3, 1),           # 3 人队 1 名后台跌入 [0.60, 0.75)
+                ({1: .30, 2: .92, 3: .68, 4: .65}, 4, None),  # 2 名后台跌破 0.75 不猜
+                ({1: .55, 2: .92, 3: .91, 4: .62}, 4, None),  # 与在场位分差不足 0.15 不猜
+                ({1: .30, 2: .68}, 2, None),                # 2 人队唯一后台未达 0.75 不猜
+                ({1: .30, 2: .92, 3: .91, 4: .40}, 4, None),  # 两名低于 0.60 不猜
+        ):
+            with self.subTest(scores=scores, members=members), \
+                    patch.object(team_wheel, 'score', side_effect=lambda _f, s, sc=scores: sc[s]):
+                self.assertEqual(team_wheel.active(frame, members), expected)
+        for bad_members in (0, 1, 5, True, '4'):
+            self.assertIsNone(team_wheel.active(frame, bad_members))
+
+    def test_non_1080p_bgra_and_invalid_frames_are_handled_safely(self):
+        import cv2
+        from src import resolution
+        base = self.frame(2, 3, 4, disc=(110, 170, 210))
+        before = resolution.source_size()
+        for w, h in ((1280, 720), (2560, 1440), (3840, 2160)):
+            scaled = cv2.resize(base, (w, h), interpolation=cv2.INTER_CUBIC)
+            self.assertEqual(team_wheel.active(scaled), 1)
+            self.assertTrue(team_wheel.charged(scaled))
+        self.assertEqual(resolution.source_size(), before)
+        bgra = np.dstack([base, np.full((1080, 1920, 1), 255, dtype=np.uint8)])
+        self.assertEqual(team_wheel.active(bgra), 1)
+        self.assertTrue(team_wheel.charged(bgra))
+        for bad in (None, np.zeros((100, 100, 3), np.uint8), np.zeros((1080, 1920), np.uint8),
+                    np.zeros((1080, 1920, 3), np.float32)):
+            self.assertEqual(team_wheel.score(bad, 1), -1.0)
+            self.assertIsNone(team_wheel.active(bad))
+            self.assertFalse(team_wheel.charged(bad))
+            self.assertEqual(team_wheel.mismatch(bad, ('灰姑娘',)), '')
+
+    def test_mismatch_ignores_empty_slot_placeholders(self):
+        reader = SimpleNamespace(recognize_wheel=lambda f, min_score: SimpleNamespace(
+            members=('cinderella', 'tinsele', None, None)))
+        with patch.object(team_wheel, '_people', return_value=reader):
+            self.assertEqual(team_wheel.mismatch(self.frame(), ('空', '', '空', '空')), '')
+            self.assertIn('1 号位', team_wheel.mismatch(self.frame(), ('汀思黎', '空')))
 
 
 if __name__ == '__main__':

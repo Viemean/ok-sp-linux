@@ -4,14 +4,17 @@ from dataclasses import replace
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import (
-    combat, energy_refill, training_goal, training_options, training_queue, training_run)
+    energy_refill, training_goal, training_options, training_queue, training_run)
 from src.daily_flow.modules.training_nav import prepare
+from src.daily_flow import battle_mode
 from src import task_settings
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 
 
 class TrainingTask(CombatTask):
+    needs_camera = True
+
     evidence = ((training_run.EFFECTIVE, '有效场数'), ('历练导航', '最后导航状态'), ('历练补找', '补找'), *CombatTask.evidence)
     _receipt = _queue = None  # 本轮回执和队列进度，只供停止说明读取
     _potions = None  # 本次运行已用的体力药，按培养目标换副本时合并计数
@@ -23,7 +26,6 @@ class TrainingTask(CombatTask):
         self.instructions = ('从大世界、主菜单或历练页开始。自动打最高已解锁难度，默认一场。授权后默认单倍 30 精力，可选双倍 60 精力。'
                              '可设连续挑战场数、本轮总预算（含首场）和预留精力。运行开始时显示本轮预计最多消耗。战斗中接手不领奖，也不续战。'
                              '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按启停热键（默认 F9）时停止并松开按键。')
-        self.default_config.pop(combat.SINGLE, None)
         training_run.configure(self)
         training_queue.configure(self)
         self.default_config.update({training_goal.GOAL: True, training_goal.ONLY: False})
@@ -36,16 +38,14 @@ class TrainingTask(CombatTask):
         tips = {key: descriptions[key] for key in (ENABLE, QUEUE) if key in descriptions}
         task_settings.arrange(
             self, [training_run.TARGET, training_goal.GOAL, training_run.ALLOW, training_run.RATE, energy_refill.LIMIT],
-            [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH, combat.LOCK_ONCE,
-             '大招 Q', '技能 E', training_run.RUNS, training_run.BUDGET, training_run.RESERVE,
-             ENABLE, QUEUE, TIMEOUT],
-            descriptions={**combat.DESCRIPTIONS,
+            [training_run.RUNS, training_run.BUDGET, training_run.RESERVE, ENABLE, QUEUE, TIMEOUT],
+            descriptions={
                           training_goal.GOAL: '打培养目标列表里第一个能自动打的，没有才打上方副本。',
                           training_goal.ONLY: '关：看全部材料。开：只看当前危情等级用得上的材料。',
                           ENABLE: '开启后按队列执行，忽略上方副本。',
                           QUEUE: '点「修改」添加「分类 · 副本 · 场数」，最多 8 项。',
                           TIMEOUT: '整轮合计（队列按每项算），连打多场时要调大。'},
-            tips={**combat.TIPS, **tips,
+            tips={**tips,
                   training_goal.GOAL: '每次运行开始时读一次历练页的「培养目标」，整轮打同一个副本；'
                                       '周本、采集、大世界敌人和还不能快速移动的副本会跳过。'
                                       '未允许消耗精力、启用历练队列，或从战斗中、副本入口页开始时不生效。',
@@ -121,6 +121,8 @@ class TrainingTask(CombatTask):
             raise
         self._show_queue(report, report.stop)
         self.check_exit_policy()
+        if not report.stop:
+            battle_mode.put_back(self, native, lease, journal)
         self.show_outcome(result)
 
     def _run_goal(self, native, lease, journal):
@@ -173,6 +175,8 @@ class TrainingTask(CombatTask):
             self._show_rounds(receipt, None if verified >= receipt.planned_runs
                               else str(result).splitlines()[-1])
         self.check_exit_policy()
+        if not skipped:
+            battle_mode.put_back(self, native, lease, journal)
         self.show_outcome(skipped or result, result)
         return None
 
@@ -187,6 +191,7 @@ class TrainingTask(CombatTask):
             journal = journal.for_module('training')
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
+            battle_mode.begin(self)
             try:
                 try:
                     queue = training_queue.read(self.config)
@@ -207,6 +212,7 @@ class TrainingTask(CombatTask):
                     return
                 self._run_target(native, lease, journal, target)
             finally:
+                battle_mode.put_back(self)
                 monitors = native.hwnd_window.visible_monitors
                 if native in monitors:
                     monitors.remove(native)

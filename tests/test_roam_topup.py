@@ -335,6 +335,68 @@ class TopupTests(unittest.TestCase):
                                lines([H.name, '进度1/1', '+80', ''])]
         self.assertEqual(roam_list.read_rows(frame, ocr), (E, Item(H.name, '1/1 · 足迹 +80', DONE, DONE, '任务')))
 
+    def test_roam_list_syncs_colon_dash_plus_and_rejects_contradictory_rows(self):
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), dtype='uint8')
+        frame[336:395, 1250] = 255
+        frame[504:563, 1250] = 90
+        for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
+            frame[533+dy-3:533+dy+4, x-3:x+4] = 60
+
+        def lines(values):
+            return [[(text, .99) for text in values]]
+
+        ocr = MagicMock()
+        # 全角冒号、花纹横线 -+20 归一化为 +20，确保下游 roam_topup.step() 可直接匹配。
+        ocr.ocr.side_effect = [lines(['累计消耗 150 点精力', '进度：60/150', '-+60', '前往']),
+                               lines(['通关1次希尔伯特旅馆。', '进度:1/1', '－＋80', ''])]
+        parsed = roam_list.read_rows(frame, ocr)
+        self.assertEqual(parsed, (
+            Item('累计消耗150点精力', '60/150 · 足迹 +60', '前往', TODO, '任务'),
+            Item('通关1次希尔伯特旅馆。', '1/1 · 足迹 +80', DONE, DONE, '任务'),
+        ))
+        self.assertEqual(top.step(parsed[0]), top.Step(ENERGY, 90, 60))
+
+        # 反例：非法的加分/进度、满进度但按钮冲突（领取/前往）、异常 OCR 返回都必须拒绝。
+        for bad in (
+            lines([E.name, '进度:60/150', '-60', '前往']),
+            lines([E.name, '进度:60/150', '--+60', '前往']),
+            lines([E.name, '进度:60/150', '+0', '前往']),
+            lines([E.name, '进度:60/150', '+1000', '前往']),
+            lines([E.name, '进度:2/1', '+20', '前往']),
+            lines([E.name, '进度:0/0', '+20', '前往']),
+            [], None, [None], [[('only_two', .99), ('items', .99)]],
+        ):
+            ocr.ocr.side_effect = [bad, lines([H.name, '进度1/1', '+80', '领取'])]
+            self.assertEqual(roam_list.read_rows(frame, ocr), (), bad)
+
+    def test_topup_name_normalization_keeps_spending_and_goal_redlines(self):
+        # 允许空格、全角数字、末尾标点和旅馆书名号，step 与 _suggestion 同步。
+        for name, val, expected in (
+            ('揭发并击败敌人 1 次', '0/1 · 足迹 +40', top.Step(WOLF, 1, 40)),
+            ('通关 1 次希尔伯特旅馆。', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('通关1次「希尔伯特旅馆」', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('累计消耗 10 点空闲行程', '0/10 · 足迹 +30', top.Step(IDLE, 10, 30)),
+            ('累计消耗１５０点精力', '60/150 · 足迹 +60', top.Step(ENERGY, 90, 60)),
+        ):
+            self.assertEqual(top.step(row(name, val)), expected, name)
+            self.assertIsNotNone(top._suggestion(name), name)
+
+        # 红线：绝不做非锚定子串匹配，绝不误匹配其他货币或目标数不一致的任务。
+        for bad_name, val in (
+            ('累计消耗10点空闲行程并购买礼包', '0/10 · 足迹 +30'),
+            ('不通关1次希尔伯特旅馆', '0/1 · 足迹 +80'),
+            ('活动：累计消耗150点精力', '60/150 · 足迹 +60'),
+            ('累计消耗150点玛那', '0/150 · 足迹 +40'),
+            ('累计消耗10点古董币', '0/10 · 足迹 +40'),
+            ('累计消耗100点活跃', '0/100 · 足迹 +40'),
+            ('累计消耗150精力药', '0/150 · 足迹 +40'),
+            ('揭发并击败敌人1次', '0/2 · 足迹 +40'),
+        ):
+            self.assertIsNone(top.step(row(bad_name, val)), bad_name)
+            if bad_name != '揭发并击败敌人1次':
+                self.assertIsNone(top._suggestion(bad_name), bad_name)
+
     def test_preset_digest_and_preview(self):
         self.assertFalse(top.DEFAULTS[top.ENABLED_KEY])
         self.assertFalse(top.allowed({'城中漫游/足迹': True}))

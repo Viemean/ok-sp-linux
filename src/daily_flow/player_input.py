@@ -62,10 +62,12 @@ class PlayerInput:
     TURN, STEP, GAP = .25, 200, .15
     IGNORED = ()
 
-    def __init__(self):
+    def __init__(self, *, foreground_target=None):
+        self.foreground_target = foreground_target
         self._touched = False
         self.any_input = False  # 设置页连一次轻触也要让开，战斗仍按持续操作判断
         self.clicked = False
+        self.movement_pressed = False  # 即便方向键在两次取帧之间已松开，也保留本次接管信号。
         self.held = {}
         self.taps = deque(maxlen=self.TAPS)
         self.moved = 0
@@ -75,6 +77,11 @@ class PlayerInput:
         if name in self.IGNORED:
             return
         if not linux_overlay_host.is_game_foreground():
+            if not down:
+                if name in _MOUSE_BUTTONS:
+                    self.held.pop(('mouse', _MOUSE_BUTTONS[name]), None)
+                elif name in _KEY_CODES:
+                    self.held.pop(('key', _KEY_CODES[name]), None)
             return
         self.any_input = True
         if name in _MOUSE_BUTTONS:
@@ -83,6 +90,8 @@ class PlayerInput:
             if name == 'lmb' and not down:
                 self.clicked = True
         elif name in _KEY_CODES:
+            if name in ('w', 'a', 's', 'd') and down:
+                self.movement_pressed = True
             self._press(('key', _KEY_CODES[name]), down, now)
 
     def _press(self, key, down, now):

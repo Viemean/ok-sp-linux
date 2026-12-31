@@ -65,6 +65,16 @@ class CatalogTests(TestCase):
                 patch.object(atlas_points, 'selectable', return_value={'fixture-entry':{'id':'entry'}}):
             self.assertEqual(hm.require_catalog(), ('fixture',))
 
+    def test_map_only_still_requires_pack_and_usable_ports_without_opening_materials(self):
+        with (patch.object(pack,'load_pack') as load,
+              patch.object(hm,'breakthrough_materials',side_effect=AssertionError('不应读取材料表')),
+              patch.object(atlas_points,'selectable',return_value={'入口':{}}) as ports):
+            self.assertEqual(hm.require_catalog(map_only=True), ())
+            load.assert_called_once_with(atlas_points.ROOT)
+            ports.return_value={}
+            with self.assertRaisesRegex(ValueError, '采集地图资料不完整'):
+                hm.require_catalog(map_only=True)
+
 
 @skipUnless(atlas_points.ROOT.is_dir(), '缺少本地解包表')
 class LocalMaterialsTests(TestCase):
@@ -124,3 +134,16 @@ class LocalMaterialsTests(TestCase):
     def test_second_load_uses_cache(self):
         with patch.object(hm, '_table', side_effect=AssertionError('重复读取')):
             self.assertIs(hm.materials(), self.catalog)
+
+
+class WorkshopCatalogRefreshTests(TestCase):
+    """地图资料重新导入后，工坊路线校验依赖的 (材料, 入口) 集合必须跟着刷新。"""
+
+    def test_catalog_tracks_refreshed_lower_caches(self):
+        from src import workshop_routes
+        with patch.object(hm, 'breakthrough_materials', return_value=['旧材料']), \
+             patch.object(atlas_points, 'selectable', return_value=['旧入口']):
+            self.assertEqual(workshop_routes.catalog(), ({'旧材料'}, {'旧入口'}))
+        with patch.object(hm, 'breakthrough_materials', return_value=['新材料']), \
+             patch.object(atlas_points, 'selectable', return_value=['新入口']):
+            self.assertEqual(workshop_routes.catalog(), ({'新材料'}, {'新入口'}))

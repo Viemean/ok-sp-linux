@@ -34,6 +34,7 @@ class Preview(QObject):
         self.dialog = None
         self.pending_page = None
         self.waiting = None
+        self.last = None        # 最近一轮一键日常的完整结果，在「…」里能看
         self.ready.connect(self.show_result, Qt.ConnectionType.QueuedConnection)
         self.blocked.connect(self.show_blocked, Qt.ConnectionType.QueuedConnection)
 
@@ -52,6 +53,7 @@ class Preview(QObject):
         self.window = window
         self.dialog = None
         from ok import og
+        _ = og
         try:
             from src import axis_overlay
             axis_overlay.install()
@@ -82,10 +84,11 @@ class Preview(QObject):
                 self.pending_watch.page = page
             self._add_axis_page(window)
             self._add_gacha_page(window)
-            self._add_route_editor_page(window)
+            # 恢复离线编辑器时重新调用 self._add_route_editor_page(window)，再给路线菜单加入口。
             if getattr(window, 'plugin_tab', None) is not None:
                 from src.workshop_page import add_workshop
                 add_workshop(window)
+            self._add_phone_page(window)
         from ok.core.events import communicate
         communicate.notification.connect(self._on_notification)
         try:
@@ -136,6 +139,19 @@ class Preview(QObject):
             from ok.util.logger import Logger
             Logger.get_logger(__name__).exception('路线编辑页没有加载')
 
+    def _add_phone_page(self, window):
+        """手机远程：默认关闭。没打开时不监听端口，也不开线程。"""
+        try:
+            from ok.ui.qt.shell.lazy_page import LazyPage
+            from src import phone_page
+            phone_page.start()
+            page = LazyPage(phone_page.build_page)
+            page.setObjectName('ok_sp_phone_page')
+            window.add_page(page, 'link', phone_page.TITLE, 'run')
+        except Exception:  # 这一页加不上不影响其他任务
+            from ok.util.logger import Logger
+            Logger.get_logger(__name__).exception('手机远程没有加载')
+
     @staticmethod
     def _route_editor_page():
         from src.route_editor_page import build_desktop_page
@@ -160,8 +176,15 @@ class Preview(QObject):
             result, self.waiting = self.waiting, None
             self.show_result(None, replace(result, prompted=False))
 
+    def show_last(self):
+        self.show_result(None, self.last, asked=True)
+
     @Slot(object, object)
-    def show_result(self, frame, text):
+    def show_result(self, frame, text, asked=False):
+        if getattr(text, 'page', '') == '一键日常' and hasattr(self.window, 'dock'):
+            self.last = text
+            if not asked:       # 新界面把结果写在卡片上，不再盖一个窗
+                return
         if isinstance(text, ResultView) and text.prompted:  # 详情放进紧接着的 #143 提示，不开第二个窗口（#149）
             self.waiting = text
             QTimer.singleShot(2000, self.show_waiting)

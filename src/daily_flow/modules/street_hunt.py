@@ -47,6 +47,7 @@ ABOUT = {FAR: 14, NEAR: 5, BESIDE: 2}       # 尖角只分远近两档，走路�
 KEEP, CHASE = 3., 45.       # 外圈暂时看不出方向（漏读一张，或人走出了范围），还照原来的方向走这么多秒；最多追多少秒
 DOUBT = 1.                  # 小尖角一伸一缩，压在红叶上更难认，没认出来就像是人在身边。刚才还不在七米以内的，连着看这么多秒都没有尖角才信
 TRIES = 3                   # 一次没对上人，最多重新靠近、观察几次
+LATE_WINDOW = 8             # 按 F 后既没有窗口也没回到大世界，最多再等几秒
 CLOSER = 1.2                # 人在走，不一定追得到身边：离得近了再追这么多秒，也停下来看
 PACE = .45                  # 隔这么多秒才转下一下：一下约 .35 秒才转完。12-25 实机隔 .1 秒连着转，叠起来又被放大（见 turn_rate），5 度转成 60 度
 HORSE = 3.                  # 开走和跳过以后这么多秒内，留意有没有骑上马
@@ -174,11 +175,26 @@ class HuntRun(BountyRun):
                  lambda frame: self.place(frame) == here, lambda frame: self.place(frame) not in (None, here),
                  '没有打开高危人员地图')
 
-    def open_map(self):
-        """打开高危人员地图，返回地图右侧说明里的巡逻点。"""
-        while (here := self.where()) != street_ui.MAP:
+    def _enter_map(self):
+        for _ in range(6):
+            if (here := self.where()) == street_ui.MAP:
+                return
             self.onward(here)
-        return self.wait(lambda frame: street_ui.spot(frame, self.task), 5, '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('没有打开高危人员地图')
+
+    def open_map(self):
+        """打开高危人员地图，返回地图右侧说明里的巡逻点。没有选中巡逻点时退回重进一次。"""
+        bare_map = lambda frame: street_ui.ready(frame, self.task, None) and not street_ui.spot(frame, self.task)
+        for attempt in range(2):
+            self._enter_map()
+            if spot := self.wait(lambda frame: street_ui.spot(frame, self.task), 5):
+                return spot
+            if attempt == 0:
+                self.wait(bare_map, 1, '高危人员地图上没有选中的巡逻点')
+                self.act(lambda: self.native.send_reward_esc(self.guard), bare_map,
+                         lambda frame: self.place(frame) not in (None, street_ui.MAP),
+                         '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('高危人员地图上没有选中的巡逻点')
 
     def drag(self, right, down):
         """把地图上往右、往下这么多像素的地方拖到正中。"""
@@ -892,6 +908,7 @@ class HuntRun(BountyRun):
             ring = read_ring(frame)
             return ring is not None and ring.color == GOLD
 
+        window = lambda frame: street_ui.offer(frame, task)
         for _ in range(TRIES):
             # 人常常就站在奖励跟前，已经能按 F；旁边还有伪装者时外圈是红的
             if not self.wait(lambda frame: loot(frame) or gilded(frame), 5):
@@ -909,11 +926,14 @@ class HuntRun(BountyRun):
             if left:
                 continue
             self.native.activity_keys(('f',), .06, self.guard)
-            offer = self.wait(lambda frame: street_ui.offer(frame, task), 4)
-            if offer:
+            offer = self.wait(window, 4)
+            if not offer and not self.wait(self.world, 2):
+                # 网络慢时窗口会晚几秒才开。只多等，不再按 F；等到的是大世界就照旧再试一次。
+                offer = self.wait(lambda frame: window(frame) or self.world(frame), LATE_WINDOW)
+                if not offer:
+                    raise RuntimeError('按 F 后没有看到认得的领奖窗口，没有领，请手动处理')
+            if isinstance(offer, tuple):
                 return self.claim(*offer)
-            if not self.wait(self.world, 2):
-                raise RuntimeError('按 F 后没有看到认得的领奖窗口，没有领，请手动处理')
         if left:
             self.skipped.append(f'{place}的奖励没捡到（没花空闲行程）')
 
@@ -1008,8 +1028,23 @@ class HuntRun(BountyRun):
         task.info_set(CLAIMED, f'{len(self.claimed)} 次，花了 {sum(self.claimed)} 点空闲行程')
 
     def open_city(self):
-        while (here := self.where()) != street_ui.CITY:
-            self.onward(here)
+        for _ in range(6):
+            if (here := self.where()) == street_ui.CITY:
+                return
+            if here in (street_ui.AFFAIRS, street_ui.MAP):
+                def visible(frame):
+                    if self.place(frame) != here:
+                        return False
+                    if here == street_ui.AFFAIRS:
+                        return street_ui.affairs_ready(frame, self.task)
+                    return street_ui.ready(frame, self.task, street_ui.spot(frame, self.task))
+
+                self.wait(visible, 1, '没有打开高危人员地图')
+                self.act(lambda: self.native.send_reward_esc(self.guard), visible,
+                         lambda frame: self.place(frame) not in (None, here), '没有打开高危人员地图')
+            else:
+                self.onward(here)
+        raise RuntimeError('没有打开高危人员地图')
 
     # ---- 一轮 ----
     def run(self):

@@ -1,5 +1,8 @@
 """按所选历练定位目标。地图只接受直达入口。"""
-from src.daily_flow.modules.training_catalog import GROUPS, category, list_target
+import re
+from unicodedata import normalize
+
+from src.daily_flow.modules.training_catalog import GROUPS, category, has_heading, list_target, norm_text
 from src.daily_flow.modules.training_vision import Scene, _balance, _read
 
 TARGET = '历练目标'
@@ -8,8 +11,45 @@ EXERCISE = '实战锻炼'
 
 # 不按某个账号的传送状态筛选。周本的 60 精力编队页不套用普通副本结算。
 TARGETS = tuple(name for group, names in GROUPS.items() if group != '重案回顾' for name in names)
+_ALL_DUNGEONS = tuple(name for names in GROUPS.values() for name in names)
+_ALL_GROUPS = tuple(GROUPS)
+_EDGE_SPECK = re.compile(r'^[^0-9A-Za-z\u4e00-\u9fff]+|[^0-9A-Za-z\u4e00-\u9fff]+$')
 _MAP_TEMPLATES = {EXERCISE:'map', '燃烧实验':'flame_map', '重力实验':'gravity_map',
                   '狼王的狩猎':'wolf_map', '乱党的骚动':'riot_map'}
+
+
+def _ordered_words(words):
+    items = [(w, re.sub(r'\s+', '', normalize('NFKC', w.text or ''))) for w in words or ()]
+    items = [(w, text) for w, text in items if text]
+    if len(items) > 1 and all(hasattr(w, 'x') and hasattr(w, 'y') for w, _ in items):
+        items.sort(key=lambda pair: (pair[0].y, pair[0].x))
+        lines = []
+        for pair in items:
+            if lines and (pair[0].y - lines[-1][0][0].y) * 1080 <= 18:
+                lines[-1].append(pair)
+            else:
+                lines.append([pair])
+        items = [pair for line in lines for pair in sorted(line, key=lambda p: p[0].x)]
+    elif len(items) > 1 and all(hasattr(w, 'x') for w, _ in items):
+        items.sort(key=lambda pair: pair[0].x)
+    return tuple(text for _, text in items)
+
+
+NO_NAME = '没认出入口的副本名或分类'     # 左上角按键还在，人还在大世界
+
+
+def _gate_matches(seen, target):
+    group = category(target)
+    if not group or not seen:
+        return False
+    joined = ''.join(seen)
+    plain = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff]+', '', joined)
+    if any(other in plain for other in _ALL_DUNGEONS if other != target):
+        return False
+    if any(other in plain for other in _ALL_GROUPS if other != group):
+        return False
+    return (joined.count(target) == 1 and joined.count(group) == 1
+            and plain.count(target) == 1 and plain.count(group) == 1)
 
 
 def indirect(hit):
@@ -72,19 +112,34 @@ def recognize(frame, task, hit, target, *, bright_key=None, landing=False):
     if target not in TARGETS or indirect(hit):
         return Scene()
 
-    def words(box):
-        if not callable(getattr(task, 'ocr', None)):
-            return ()
-        return tuple(w.text.strip().replace(' ', '') for w in _read(task,frame,box))
+    has_ocr = frame is not None and callable(getattr(task, 'ocr', None))
 
-    if hit('training_heading', 560,182,784,290,.90):
-        step = list_target(frame, hit, target, read=lambda box: [
-            (w.text.strip().replace(' ', ''), round(w.x*1920), round(w.y*1080)) for w in _read(task, frame, box)]
-            if callable(getattr(task, 'ocr', None)) else [])
+    def words(box):
+        if not has_ocr:
+            return ()
+        return _ordered_words(_read(task, frame, box))
+
+    def read_list():
+        if not has_ocr:
+            return None
+        cache = {}
+
+        def read(box):
+            if box not in cache:
+                cache[box] = [(norm_text(w.text), round(w.x*1920), round(w.y*1080))
+                              for w in _read(task, frame, box) or ()]
+            return cache[box]
+        return read
+
+    def catalog(read):
+        step = list_target(frame, hit, target, read=read)
         if step:
-            energy, cap = _balance(task,frame,1571)
+            energy, cap = _balance(task, frame, 1571)
             return Scene(*step, energy, energy_cap=cap)
         return Scene(detail='没认出历练分类或副本卡片')
+
+    if has_heading(frame, hit):
+        return catalog(read_list())
 
     if hit('training_travel_cost', 1482,851,1779,962,.86):
         point, detail = _button(frame, hit)
@@ -93,7 +148,7 @@ def recognize(frame, task, hit, target, *, bright_key=None, landing=False):
         marker = _MAP_TEMPLATES.get(target)
         if not (marker and hit('training_'+marker,1362,14,1646,114,.90)):
             names = words((1412,33,1614,92))
-            if names != (target,):
+            if _EDGE_SPECK.sub('', ''.join(names)) != target:
                 # 只显示目标名中读到的片段，不把无关画面里的文字写进日志。
                 part = f'，只读到「{names[0]}」' if len(names) == 1 and names[0] in target else ''
                 return Scene(detail='没认出副本名'+part)
@@ -109,9 +164,13 @@ def recognize(frame, task, hit, target, *, bright_key=None, landing=False):
                 hit('training_'+key,641,221,1055,473,.76)
                 for key in ('gate','gate_med','gate_mid','gate_walk','gate_near','portal1','portal2')):
             return Scene('gate_walk')
-        if words((641,214,1056,464)) == (target, category(target)):
+        if _gate_matches(words((641,214,1056,464)), target):
             return Scene('gate_walk')
-        return Scene(detail='没认出入口的副本名或分类')
+        return Scene(detail=NO_NAME)
     if hit('training_travel', 1490, 932, 1793, 1035, .84):
         return Scene(detail='没认出快速移动的标价')
+
+    read = read_list()
+    if read is not None and has_heading(frame, hit, read):
+        return catalog(read)
     return Scene()

@@ -9,7 +9,9 @@ import re
 from src.daily_flow.modules.vine_rules import (
     HAND_COUNTS, LIVE_HAND_COUNTS, MASKED, RANKS, _draw_keep, _remainder, choose,
 )
-from src.daily_flow.vine_engine import advise, es_play, es_value, highscore, market, planner, rollout, strategy
+from src.daily_flow.vine_engine import (
+    advise, es_play, es_value, highscore, market, planner, precision_play, precision_shop, rollout, strategy,
+)
 
 SUIT = {'Y': 'M', 'R': 'R', 'B': 'S', 'G': 'F'}
 POLICY_OPTION = '红藤出牌策略'
@@ -17,7 +19,8 @@ LOCAL_POLICY = '原版'
 CLASSIC_POLICY = '上游经典'
 ES_POLICY = '上游新策略 E_s'
 HIGHSCORE_POLICY = '高分稳过'
-POLICIES = (CLASSIC_POLICY, ES_POLICY, HIGHSCORE_POLICY, LOCAL_POLICY)
+PRECISION_POLICY = '精算最优'
+POLICIES = (CLASSIC_POLICY, ES_POLICY, HIGHSCORE_POLICY, LOCAL_POLICY, PRECISION_POLICY)
 
 KULATI_FLUSH = {'同心拉格', '金月之冠', '长风之冠', '亲与爱', '血亲之冠', '饱和集'}
 KULATI_EARLY = KULATI_FLUSH | {'加冕', '双射之冠', '特权', '最后一战', '苦修', '节俭', '穷途之冠', '同谋', '储君之冠'}
@@ -124,8 +127,9 @@ class Strategy:
         visible = [i for i,c in enumerate(cards) if c != MASKED]
         known = [cards[i] for i in visible]
         counts = LIVE_HAND_COUNTS if self.pile == 0 else HAND_COUNTS
+        min_visible = 1 if self.policy == PRECISION_POLICY and self.pile == 0 else min(5, len(cards))
         if (not 1 <= plays <= 4 or not 0 <= discards <= 4 or (needed is not None and needed <= 0)
-                or len(cards) not in counts or len(known) < min(5, len(cards))
+                or len(cards) not in counts or len(known) < min_visible
                 or any(not isinstance(c, str) or len(c) != 2 or c[0] not in RANKS or c[1] not in SUIT for c in known)):
             raise ValueError('手牌、比分或次数异常')
         st = dict(plays=plays, disc=discards, pile=pile, last_play=plays == 1, levels=levels,
@@ -134,7 +138,7 @@ class Strategy:
         if self.role == 6:
             st['suits'] = 'MF'
             st['copies'] = 2
-        if needed is None and pile:
+        if needed is None and pile and self.policy != PRECISION_POLICY:
             self.decision_trace = {'path': 'legacy_no_score'}
             remaining = _remaining_suits(list(map(convert, known)), st) if self.role in (3, 6) else None
             return choose(cards, discards, plays, needed, levels, remaining=remaining)
@@ -154,7 +158,20 @@ class Strategy:
         # 有遮蔽牌时，以及对劳伦、库拉蒂时，E_s 交给上游经典策略。
         es = self.policy == ES_POLICY and len(known) == len(cards) and self.role not in (3, 6)
         classic = not es and self.policy in (CLASSIC_POLICY, ES_POLICY)
-        if not pile:
+        precision_stats = None
+        if self.policy == PRECISION_POLICY:
+            path = 'precision'
+            st.update(enhanced=True, role=self.role, masked_count=len(cards) - len(known))
+            if needed is None:
+                choices = advise.solve(list(map(convert, known)), st, discards=discards)
+                best = choices[0]
+                action, indices = 'play', best['位置']
+            else:
+                precision_stats = {}
+                action, indices, best = precision_play.choose(
+                    list(map(convert, known)), st, needed + 1, stats=precision_stats,
+                )
+        elif not pile:
             # 没牌可补，保留弃牌次数参与计分，同分时少带走余牌。算分的口径跟着选中的策略。
             path = 'empty_pile'
             st['enhanced'] = not classic
@@ -188,8 +205,10 @@ class Strategy:
         self.decision_trace = dict(path=path, chips=best['传闻'], multiplier=best['可信度'],
                                    scoring_cards=best['计分牌'], estimate=best['分数'],
                                    estimate_kind='played_combo' if action == 'play' else 'current_hand_preview',
-                                   scoring_mode='enhanced' if path in ('planner', 'upstream_es', 'highscore')
+                                   scoring_mode='enhanced' if path in ('planner', 'upstream_es', 'highscore', 'precision')
                                    or path == 'empty_pile' and not classic else 'standard')
+        if precision_stats:
+            self.decision_trace.update(precision_stats)
         check_action(action, indices, len(known), discards)
         selected = tuple(sorted(visible[i - 1] for i in indices))
         return action, selected, best['牌型'], best['分数']
@@ -252,7 +271,7 @@ class Strategy:
         if not rnd:
             return None, None
         resumed = self.role is None and self.round_shape == (8, 4, 3)
-        if (self.role == 1 or resumed) and self.policy in (CLASSIC_POLICY, ES_POLICY, HIGHSCORE_POLICY):
+        if (self.role == 1 or resumed) and self.policy in (CLASSIC_POLICY, ES_POLICY, HIGHSCORE_POLICY, PRECISION_POLICY):
             if total == 14 and rnd < total:
                 return rnd, total
         if self.role != 1 and rnd == total - 1:
@@ -269,8 +288,14 @@ class Strategy:
             rnd, total = self._round_numbers()
         return (rnd, total) if rnd and rnd < total else (None, None)
 
-    def should_refresh(self, money, price, count):
+    def should_refresh(self, money, price, count, *, allow_sale=False):
         rnd, total = self.refresh_rounds()
+        if self.policy == PRECISION_POLICY:
+            if (not rnd or type(money) is not int or type(price) is not int
+                    or type(count) is not int or count not in (0, 1)
+                    or not 4 <= price <= 4 + count):
+                return False
+            return self._precision_should_refresh(money, price, count, rnd, total, allow_sale=allow_sale)
         if not rnd or count not in (0, 1) or not 4 <= price <= 4+count:
             return False
         # 前期保留四档利息。最后三店逐步放开，换完至少还买得起一瓶拉格。边沁的牌组没有利息，攒着没用。
@@ -308,10 +333,117 @@ class Strategy:
         kind, slot, _ = shop.choose(items, rerolls=2)
         return (candidates[slot] if kind == 'buy' else None), True
 
+    def _precision_base_hand(self):
+        if self.base_hand_obs is not None:
+            return self.base_hand_obs
+        role_default = 10 if self.role == 5 else 8
+        hand = self.round_shape[0] if self.round_shape else role_default
+        priv = sum(1 for k in self.knowers if k.get('name') == '特权')
+        if priv and self.role in (1, 2, 3, 4, 5, 6):
+            return max(role_default, hand - priv)
+        return max(1, hand - priv)
+
+    def _precision_slots(self):
+        if self.stock is not None:
+            if not (isinstance(self.stock, tuple) and len(self.stock) == 2):
+                return None
+            owned, cap = self.stock
+            if type(owned) is not int or type(cap) is not int or not 0 <= owned <= cap <= 9:
+                return None
+            # Mid-run stock can report occupied unverified slots; never fabricate free slots.
+            free = max(0, cap - max(owned, len(self.knowers)))
+            return len(self.knowers) + free
+        default = 6 if self.role == 2 else (4 if self.role == 5 else 5)
+        return max(len(self.knowers), default)
+
+    def _precision_shop_state(self, slots):
+        if self.round_shape:
+            _, plays, disc = self.round_shape
+        else:
+            plays = 3 if self.role == 2 else 4
+            disc = 3
+        return dict(
+            knowers=self.knowers,
+            levels=self.latest_levels,
+            slots=slots,
+            no_face=self.role == 3,
+            suits='MF' if self.role == 6 else 'MRSF',
+            copies=2 if self.role == 6 else 1,
+            base_hand=self._precision_base_hand(),
+            max_plays=plays,
+            max_disc=disc,
+        )
+
+    def _precision_can_sale_for_refresh(self, allow_sale):
+        held = self.knowers
+        return (
+            bool(allow_sale)
+            and self.role == 1
+            and not self.sold
+            and not self.base_hand_uncertain
+            and self.shop_round() is not None
+            and self.round_shape is not None
+            and (self.stock is None or self.stock[0] == len(held))
+            and 1 <= len(held) <= 6
+            and all(k.get('paid') and k.get('description') for k in held)
+        )
+
+    def _precision_should_refresh(self, money, price, count, rnd, total, *, allow_sale=False):
+        if self.hold or type(money) is not int or money - price < 3:
+            return False
+        slots = self._precision_slots()
+        if slots is None:
+            return False
+        state = self._precision_shop_state(slots)
+        shop = precision_shop.PrecisionShop(
+            state, money, rnd, total, role=self.role, cur_target=self.target,
+        )
+        return shop.should_refresh(price, count, allow_sale=self._precision_can_sale_for_refresh(allow_sale))
+
+    def _precision_shop(self, offers):
+        """按已核验商品、真实槽位和回合估值。异常读数不回退到其他购物策略。"""
+        rnd, total = self._round_numbers()
+        if self.hold or not offers or not rnd or rnd >= total:
+            return None
+        if any(type(o.clues) is not int or o.clues != offers[0].clues for o in offers):
+            return None
+        white = [o for o in offers if o.category == 'white']
+        if white:
+            if any(type(o.owned) is not int or o.owned != len(self.knowers)
+                   or type(o.capacity) is not int or not o.owned <= o.capacity <= 9 for o in white):
+                return None
+            if len({o.capacity for o in white}) != 1:
+                return None
+            slots = white[0].capacity
+        else:
+            slots = self._precision_slots()
+            if slots is None:
+                return None
+
+        candidates = []
+        for o in offers:
+            if type(o.price) is not int or not 1 <= o.price <= min(o.clues, 18):
+                continue
+            if o.category == 'upgrade':
+                if market.LAGER.get(o.name) == (o.kind, *o.delta) and self.rate(o):
+                    candidates.append(o)
+            elif o.category == 'white' and o.name in market.WEIGHTS and self.rate(o):
+                candidates.append(o)
+        if not candidates:
+            return None
+
+        items = [dict(name=o.name, desc=o.description, price=o.price) for o in candidates]
+        state = self._precision_shop_state(slots)
+        shop = precision_shop.PrecisionShop(
+            state, candidates[0].clues, rnd, total, role=self.role, cur_target=self.target,
+        )
+        plan = shop.choose(items, allow_sale=False, allow_refresh=False)
+        return candidates[plan.slot] if plan.kind == 'buy' and plan.slot is not None else None
+
     def sell_pair(self, offers):
         self.last_sale_policy = None
         rnd = self.shop_round()
-        if (self.policy not in (ES_POLICY, HIGHSCORE_POLICY)
+        if (self.policy not in (ES_POLICY, HIGHSCORE_POLICY, PRECISION_POLICY)
                 or self.role != 1 or not rnd or not self.round_shape
                 or self.base_hand_uncertain):
             return None
@@ -321,6 +453,48 @@ class Strategy:
         if not (white and 1 <= len(held) <= 6 and all(k.get('paid') and k.get('description') for k in held)):
             return None
         hand, plays, disc = self.round_shape
+        if self.policy == PRECISION_POLICY:
+            rnd_no, total = self._round_numbers()
+            if (self.hold or self.sold
+                    or not rnd_no or not total or rnd_no >= total
+                    or any(type(o.clues) is not int or o.clues != white[0].clues
+                           or type(o.capacity) is not int or type(o.owned) is not int for o in white)):
+                return None
+            white = [
+                o for o in white
+                if hand == 8 or not (
+                    getattr(o, 'effect', '') == 'hand_limit'
+                    or o.name == '特权'
+                    or '手牌上限+1' in (o.description or '')
+                )
+            ]
+            if not white:
+                return None
+            state = dict(
+                knowers=held,
+                levels=self.latest_levels,
+                slots=len(held),
+                no_face=self.role == 3,
+                base_hand=self._precision_base_hand(),
+                max_plays=plays,
+                max_disc=disc,
+            )
+            shop = precision_shop.PrecisionShop(
+                state, white[0].clues, rnd_no, total, role=self.role, cur_target=self.target,
+            )
+            items = [dict(name=o.name, desc=o.description, price=o.price) for o in white]
+            plan = shop.choose(items, allow_sale=True, allow_refresh=False)
+            if plan.kind == 'swap' and plan.slot is not None and plan.sell_index is not None:
+                index = plan.sell_index
+                slot = plan.slot
+                remaining = held[:index] + held[index+1:]
+                if not market.rate(dict(state, knowers=remaining), white[slot].name, white[slot].description):
+                    return None
+                refund = precision_shop.refund_for(held[index])
+                if refund and refund + white[slot].clues >= white[slot].price:
+                    self.last_sale_policy = self.policy
+                    return white[slot], index, refund
+            return None
         state = dict(knowers=held,levels=self.latest_levels,slots=len(held),base_hand=hand,
                      max_plays=plays,max_disc=disc)
         shop=es_value.ValueShop(state,white[0].clues,rnd,es_value.TARGETS)
@@ -338,6 +512,8 @@ class Strategy:
         return None
 
     def prefer(self, offers):
+        if self.policy == PRECISION_POLICY:
+            return self._precision_shop(offers)
         rnd, total = self._shop_rounds()
         last = rnd is not None and rnd == total - 1
         kulati = (self.role == 6 and self.policy in (ES_POLICY, HIGHSCORE_POLICY)

@@ -387,11 +387,14 @@ class PlayerBoundaryTests(unittest.TestCase):
             self.assertEqual(player.step(image, self.task, scored_hit(CLEAR), now)['page'], 'combat')
 
     def test_bridged_frame_never_reports_a_ready_skill(self):
-        image, player = self.image + 255, combat.Player()
-        lit = {**DIM['p'], 'combat_e_lit': (1809, 871)}
+        import cv2
+        image, player = self.image.copy(), combat.Player()
+        cv2.circle(image, (1805, 882), 36, (40, 40, 40), -1)
+        cv2.circle(image, (1805, 882), 14, (240, 240, 240), -1)
+        self.task.config['技能 E'] = True
         self.confirmed(player, image)
-        self.assertTrue(player.step(image, self.task, scored_hit({**CLEAR, 'combat_e_lit': (1809, 871)}), .12)['skill_ready'])
-        state = player.step(image, self.task, scored_hit(lit), .16)
+        self.assertTrue(player.step(image, self.task, scored_hit(CLEAR), .12)['skill_ready'])
+        state = player.step(image, self.task, scored_hit(DIM['p']), .16)
         self.assertTrue(state['bridged'] and state['parry'])
         self.assertFalse(state['skill_ready'] or state['ultimate_ready'])
 
@@ -436,6 +439,14 @@ class PlayerBoundaryTests(unittest.TestCase):
         self.confirmed(player, self.image)
         del hit.score  # 旅馆选门等只给命中结果的调用方
         self.assertEqual(player.step(self.image, self.task, hit, .12)['page'], 'unknown')
+
+    def test_missing_single_marks_leave_timed_fights_available(self):
+        self.task.config[combat.SINGLE] = True
+        self.task.executor = SimpleNamespace(feature_set=SimpleNamespace(feature_exists=lambda _: False))
+        single = {k: v for k, v in CLEAR.items() if k != 'combat_clock'}
+        player = combat.Player()
+        self.assertEqual(player.step(self.image, self.task, scored_hit(single))['page'], 'unknown')
+        self.assertEqual(player.step(self.image, self.task, scored_hit(CLEAR))['page'], 'combat')
 
     def test_untimed_fight_is_not_bridged(self):
         self.task.config[combat.SINGLE] = True

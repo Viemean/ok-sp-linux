@@ -92,6 +92,33 @@ class DailyCheckpointRuntimeLogicTests(unittest.TestCase):
         self.store.save(cp)
         return json.loads(self.store.path.read_text(encoding='utf-8'))
 
+    def test_build_skips_keep_their_state_after_insertion_into_report(self):
+        from src.daily_flow.report import insert_skipped
+
+        cfg = {'自动历练': True, '自动重案回顾': True}
+        skipped = [
+            ModuleResult('training', ModuleStatus.NOT_AUTHORIZED, '历练 · 按培养目标'),
+            ModuleResult('weekly_review', ModuleStatus.NOT_AUTHORIZED, '重案回顾（每周）'),
+        ]
+        task = SimpleNamespace(_build_skips=skipped)
+        rec = create_recorder_for_task(task, cfg, store=self.store, journal=self.journal)
+        self.assertTrue(rec.try_begin())
+        self.addCleanup(rec.close)
+        report = DailyReport.create()
+        self.assertTrue(rec.on_progress(report, activated=True))
+        expected = {item.module_id: ('failed', item.title) for item in skipped}
+        self.assertEqual({i.module_id: (i.state, i.title) for i in self.store.load().items}, expected)
+
+        # 一键日常在编排结束后将构建时跳过的结果原样插入报告。没有业务变化，不应重写断点。
+        for item in skipped:
+            insert_skipped(report, item, 0, {})
+        self.assertFalse(rec.on_progress(report))
+        self.assertEqual(rec.save_count, 1)
+
+        # 强制再落盘，确认不是仅靠去重保留了旧文件。
+        self.assertTrue(rec.on_progress(report, stop_reason='partial'))
+        self.assertEqual({i.module_id: (i.state, i.title) for i in self.store.load().items}, expected)
+
     def test_incremental_save_dedup_clicked_vs_verified_and_privacy_scrub(self):
         """每个模块确认后增量保存、相同快照去重、区分已点击与已核验、绝不落盘原始说明/路径/UID。"""
         cfg = {'城市地产': True, '邮件': True, '城中漫游/足迹': True, '保存执行报告': False}
@@ -577,7 +604,14 @@ class DailyRuntimeEndToEndPreviewTests(unittest.TestCase):
 
         def serve(run):
             run.frame, run.back = lambda: None, lambda: None
-            run.click = lambda name, point: clicks.append(name)
+            run.guard = lambda: None
+
+            def click(action, target, guard):
+                run.native.point = target
+                guard()
+                clicks.append(action.removeprefix('gift_'))
+
+            run.native = MagicMock(click_client=click)
 
             def refill(name, need, notes):
                 run.restock([good.name], need)
@@ -775,6 +809,81 @@ class DailyRuntimeEndToEndPreviewTests(unittest.TestCase):
         next_run = create_recorder_for_task(task, task.config)
         self.addCleanup(next_run.close)
         self.assertTrue(next_run.try_begin())
+
+    def _mixed_daily(self, first, second, *, hotel_first=False):
+        from src.daily_flow.actions import acquire_window_lease
+        from tests.test_daily_extras import Extra, IDLE, HOTEL
+        self.enterContext(patch.object(daily_order, 'shown', True))
+        task = self._checkpoint_task()
+        keys = [HOTEL, '邮件', IDLE, '城市地产'] if hotel_first else [IDLE, '邮件', HOTEL, '城市地产']
+        task.config.update(dict.fromkeys(keys, True))
+        daily_order.save(task.config, keys + [key for key in daily_order.DEFAULT if key not in keys])
+        calls = []
+
+        def normal(name, label):
+            def run(_task, lease, _gateway):
+                lease.assert_valid()
+                calls.append(label)
+                return _ok_result(name, label)
+            return _ScriptModule(name, label, label, 10, run)
+
+        def separate(end):
+            def run(child):
+                with acquire_window_lease():
+                    extras.notify_started(child)
+                    child.outcome = end() if callable(end) else end
+            return run
+
+        def start(lease, _gateway, locks, can_return):
+            lease.assert_valid()
+            calls.append(('start_daily', set(locks), can_return()))
+
+        modules = daily_order.apply([normal('estate', '城市地产'), normal('mail', '邮件')], task.config)
+        task.executor.onetime_tasks = [Extra(keys[0], calls, separate(first)), Extra(keys[2], calls, separate(second))]
+        self.enterContext(patch.object(task, 'start_daily', start))
+        self.enterContext(patch.object(task, 'build_modules', return_value=modules))
+        shown = self.enterContext(patch.object(task, 'show_results'))
+        task.run()
+        return calls, shown.call_args.args[0]
+
+    def test_first_and_middle_extras_follow_the_saved_order_with_their_own_lease(self):
+        from tests.test_daily_extras import IDLE, HOTEL, ending
+        calls, report = self._mixed_daily(ending(Kind.FINISHED), ending(Kind.FINISHED))
+        self.assertEqual(calls, [IDLE, '邮件', HOTEL, '城市地产'])
+        self.assertEqual([m.module_id for m in report.modules], ['extra_idle', 'mail', 'extra_hotel', 'estate'])
+        self.assertEqual(report.overall_status, 'completed')
+
+    def test_unconfirmed_middle_extra_stops_next_module_and_keeps_order_in_checkpoint(self):
+        from tests.test_daily_extras import IDLE, HOTEL, ending
+        calls, report = self._mixed_daily(ending(Kind.FINISHED), ending(Kind.UNCLEAR, pending=True))
+        self.assertEqual(calls, [IDLE, '邮件', HOTEL])
+        self.assertTrue(report.round_stopped)
+        self.assertEqual(report.modules[-1].status, ModuleStatus.PENDING)
+        saved = CheckpointStore(self.tmp / 'daily-resume.json').load()
+        self.assertEqual(saved.order, ('extra_idle', 'mail', 'extra_hotel', 'estate'))
+
+    def test_f10_in_first_hotel_stops_daily_and_next_extra(self):
+        from tests.test_daily_extras import HOTEL, ending
+
+        def stop():
+            hard_stop('F10')
+            return ending(Kind.TAKEOVER)
+
+        calls, report = self._mixed_daily(stop, ending(Kind.FINISHED), hotel_first=True)
+        self.assertEqual(calls, [HOTEL])
+        self.assertTrue(report.round_stopped)
+        self.assertEqual([m.status for m in report.modules[1:]], [ModuleStatus.PENDING] * 3)
+
+    def test_old_coffee_lock_skips_only_idle_in_mixed_order(self):
+        from tests.test_daily_extras import HOTEL, ending
+        from tests.test_pending_records import coffee_record
+        coffee = self._journal().coffee_reward()
+        coffee.path.write_text(json.dumps(coffee_record()), encoding='utf8')
+        calls, report = self._mixed_daily(ending(Kind.FINISHED), ending(Kind.FINISHED))
+        self.assertEqual(calls, [('start_daily', {'coffee'}, True), '邮件', HOTEL, '城市地产'])
+        self.assertTrue(report.pending)
+        self.assertFalse(report.round_stopped)
+        self.assertEqual(report.modules[0].status, ModuleStatus.SKIPPED_PENDING)
 
     def test_first_extra_interrupted_after_charge_preserves_budget_but_busy_preserves_file(self):
         from ok.task.exceptions import FinishedException

@@ -642,3 +642,66 @@ class DailyReturnTests(Fixture):
             run.open_companions()
         self.assertEqual(self.sent, ['Esc', 'gift_companions'])
         self.assertEqual(self.here, '同谋')
+
+    def test_recover_daily_tolerates_small_jitter_and_handles_unknown_return(self):
+        from src.daily_flow.modules import pc_ui
+        from src.daily_flow.modules.reward_types import UNKNOWN
+
+        mod = SimpleNamespace(mode='mail', supports_menu=True, page_reader=None)
+        # can_return 为假时容忍 1-2px 抖动，>=3px 偏移不确认
+        jitter = iter([
+            page(MENU, (Target('mail_entry', (1414, 326)),)),
+            page(MENU, (Target('mail_entry', (1416, 325)),)),
+        ])
+        with self.leases.acquire() as lease, patch.object(pc_ui, 'read_pc', side_effect=lambda *a, **kw: next(jitter)):
+            self.assertEqual(self.task.recover_daily(mod, lease, self.gateway), 'menu')
+
+        drifted = [
+            page(MENU, (Target('mail_entry', (1414 + (i % 2) * 3, 326)),))
+            for i in range(24)
+        ]
+        it = iter(drifted)
+        with self.leases.acquire() as lease, patch.object(pc_ui, 'read_pc', side_effect=lambda *a, **kw: next(it)):
+            self.assertIsNone(self.task.recover_daily(mod, lease, self.gateway))
+
+        # _return_daily 返回非 HOME/MENU 时 recover_daily 返回 None 而非误报 'menu'
+        with self.leases.acquire() as lease, \
+                patch.object(pc_ui, 'read_pc', return_value=Snapshot(UNKNOWN)), \
+                patch.object(self.task, '_return_daily', return_value=UNKNOWN):
+            self.assertIsNone(self.task.recover_daily(mod, lease, self.gateway, can_return=lambda: True))
+
+    def test_recover_daily_exit_page_without_pending_sends_esc_with_jitter(self):
+        from src.daily_flow.modules import pc_ui
+
+        self.sent = []
+        self.native.clickable = lambda: True
+        self.native.send_reward_esc = lambda guard: (guard(), self.sent.append('Esc'))
+        exit_views = iter([
+            page(MENU, (Target('mail_entry', (1414, 326)),)),
+            page(MENU, (Target('mail_entry', (1415, 327)),)),
+            page(HOME),
+            page(HOME),
+        ])
+        with self.leases.acquire() as lease, patch.object(pc_ui, 'read_pc', side_effect=lambda *a, **kw: next(exit_views)):
+            self.assertEqual(self.task.recover_daily(None, lease, self.gateway, exit_page=True, pending=None), 'home')
+        self.assertEqual(self.sent, ['Esc'])
+
+    def test_start_daily_skips_modal_dialog(self):
+        self.start_on('邮件')
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=True), \
+                patch('src.daily_flow.modules.go_home.full_page', side_effect=AssertionError('弹窗不应走 full_page')):
+            with self.leases.acquire() as lease:
+                self.task.start_daily(lease, self.gateway, {}, lambda: True)
+
+    def test_preview_tolerates_malformed_extra_config(self):
+        from src.tasks.DailyUnifiedTask import preview
+        from src.daily_flow import reward_budget
+
+        shared = reward_budget.SharedBudget.start({reward_budget.ENABLED: True})
+        est = SimpleNamespace(cost=30, max_energy=0)
+        bad_extra = SimpleNamespace(config=None)
+        bad_hunt = SimpleNamespace(config={'刷取地点': 123})
+        with patch('src.daily_flow.extras.chosen', return_value=('希尔伯特旅馆', '自动刷狼人')), \
+                patch('src.daily_flow.extras.task_of', side_effect=lambda _d, k: bad_extra if k == '希尔伯特旅馆' else bad_hunt):
+            lines = list(preview(self.task, {}, shared, est))
+        self.assertEqual(len(lines), 2)

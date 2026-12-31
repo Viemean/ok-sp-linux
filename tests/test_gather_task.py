@@ -48,7 +48,9 @@ class EntryTests(TestCase):
             assist._enabled=enabled
             assist.config={'_enabled':enabled}
             assist._target=('前往',(1,1))
-            def during(current,native,lease):
+            def during(current,native,lease,**options):
+                if current == ui.GUIDE:
+                    self.assertEqual(options['recording'], (routes.GENERIC, False))
                 self.assertFalse(assist.enabled)
                 self.assertFalse(assist.seen(None))
                 self.assertIsNone(assist._target)
@@ -118,10 +120,31 @@ class EntryTests(TestCase):
                 t.run()
             patrol.assert_called_once_with()
 
+    def test_map_without_material_catalog_still_offers_generic_recording(self):
+        from src.daily_flow.modules import harvest_materials
+        def require(*, map_only=False):
+            if not map_only:
+                raise ValueError('材料目录不可用')
+            return ()
+        with patch.object(harvest_materials,'require_catalog',side_effect=require):
+            t = ui.GatherTask(self.world.executor,None)
+            self.assertIn('仍可录制通用路线', t.instructions)
+            self.assertEqual(t.config_type[ui.RECORD_CATEGORY]['options'], [routes.GENERIC])
+            self.assertEqual(t.config_type[ui.MATERIAL]['options'], ['请选择材料'])
+            t.config = dict(t.default_config)
+            t.config[ui.MODE] = ui.GUIDE
+            with patch('src.harvest_map_view.open_map') as open_map:
+                t.material_map()
+                open_map.assert_called_once_with(t,routes.GENERIC,t.config[ui.REACH])
+
     def test_trial_defaults(self):
         self.assertEqual(self.task.config[ui.MODE],ui.AUTO)
         self.assertEqual(self.task.config[ui.LIMIT],3)
         choices = self.task.config_type[ui.MATERIAL]['options']
+        self.assertEqual(self.task.config[ui.RECORD_CATEGORY], routes.GENERIC)
+        self.assertEqual(self.task.config_type[ui.RECORD_CATEGORY]['options'], [routes.GENERIC, *choices[1:]])
+        self.assertNotIn(routes.GENERIC, choices)
+        self.assertNotIn(ui.MATERIAL, ui.FIELDS[ui.GUIDE])
         if len(choices)>1:
             self.assertEqual(choices,['请选择材料','金枝槲寄生','小罐螺','短效电激核心','可回收白砂'])
 
@@ -175,11 +198,61 @@ class EntryTests(TestCase):
         self.assertFalse(self.world.keys)
         self.assertFalse(self.world.held)
 
+    def test_local_planned_mode_missing_file_or_changed_saved_selection_is_inert(self):
+        from src.daily_flow.modules import harvest_lines
+        task=self.task
+        task.config.update({ui.MODE:ui.PRESET,ui.LINES:['甲']})
+        with patch.object(harvest_lines,'catalog',side_effect=ValueError('缺少本机地图路线')), \
+                patch.object(ui,'acquire_window_lease') as lease:
+            with self.assertRaisesRegex(ValueError,'缺少本机地图路线'):
+                task.run()
+            lease.assert_not_called()
+        task._line_digest='new'
+        raw={ui.MODE:ui.PRESET,ui.LINES:['甲'],ui.LINE_DIGEST:'old'}
+        config=dict(task.default_config,**raw)
+        task.migrate_config(raw,config)
+        self.assertEqual(config[ui.MODE],ui.PRESET)
+        self.assertEqual(config[ui.LINES],[])
+        self.assertEqual(config[ui.LINE_DIGEST],'new')
+
+    def test_local_planned_mode_validates_all_before_minimap_and_walk(self):
+        from src import harvest_overlay
+        from src.daily_flow.modules import harvest_lines, harvest_run
+        task=self.task
+        data=harvest_lines.Catalog({'甲':{}},{'组合':['甲']},'digest')
+        task._line_digest='digest'
+        task.config.update({ui.MODE:ui.PRESET,ui.LINES:['组合','甲'],ui.LINE_DIGEST:'digest'})
+        with patch.object(harvest_lines,'catalog',return_value=data), \
+                patch.object(harvest_run,'Run') as factory:
+            run=factory.return_value
+            task.run()
+            run.line_plans.assert_called_once_with(data,['甲'])
+            run.collect_lines.assert_called_once_with(run.line_plans.return_value,
+                                                      display_factory=harvest_overlay.displaying)
+            calls=[c[0] for c in run.method_calls]
+            self.assertLess(calls.index('line_plans'),calls.index('prepare_minimap'))
+            self.assertLess(calls.index('prepare_minimap'),calls.index('collect_lines'))
+            run.reset_mock()
+            run.line_plans.side_effect=ValueError('地图路线失配')
+            with self.assertRaisesRegex(ValueError,'地图路线失配'):
+                task.run()
+            run.prepare_minimap.assert_not_called()
+            run.collect_lines.assert_not_called()
+            run.open_map.assert_not_called()
+        with patch.object(harvest_lines,'catalog',return_value=data), \
+                patch.object(ui,'acquire_window_lease') as lease:
+            for loaded, saved in (('old','digest'), ('digest','old')):
+                task._line_digest=loaded
+                task.config[ui.LINE_DIGEST]=saved
+                with self.assertRaisesRegex(ValueError,'已更新'):
+                    task.run()
+                lease.assert_not_called()
+
     def test_compact_modes(self):
         from src.look.desk import shown, common
         task = self.task
         self.assertEqual(common(task), [ui.MODE])
-        self.assertEqual(task.config_type[ui.MODE]['options'],[ui.AUTO,ui.JSON_MODE,ui.GUIDE,ui.PATROL])
+        self.assertEqual(task.config_type[ui.MODE]['options'],[ui.AUTO,ui.JSON_MODE,ui.GUIDE,ui.PATROL,ui.PRESET])
         for mode in ui.OPTIONS:
             task.config[ui.MODE]=mode
             self.assertEqual(shown(task,common(task)),[ui.MODE,*ui.FIELDS[mode]])
@@ -450,7 +523,7 @@ class EntryTests(TestCase):
         from src.daily_flow.modules import gather_short_route, harvest_run
         task = self.task
         self.assertFalse(task.config.get(ui.SHORT))
-        task.config.update({ui.MODE:ui.GUIDE, ui.SHORT:True, ui.MATERIAL:'金枝槲寄生'})
+        task.config.update({ui.MODE:ui.GUIDE, ui.SHORT:True, ui.RECORD_CATEGORY:'金枝槲寄生'})
         with (patch.object(harvest_run, 'Run') as make, patch.object(task, '_continuous') as manual,
               patch.object(gather_short_route, 'record_nearby', return_value=1) as record):
             task.run()
@@ -458,17 +531,33 @@ class EntryTests(TestCase):
         record.assert_called_once_with(make.return_value, '金枝槲寄生', 1)
         manual.assert_not_called()
 
-    def test_manual_port_recording(self):
+    def test_short_recording_cannot_reuse_auto_material_without_explicit_category(self):
+        self.task.config.update({ui.MODE:ui.GUIDE, ui.SHORT:True, ui.MATERIAL:'金枝槲寄生'})
+        with patch.object(ui, 'route_input') as lease:
+            with self.assertRaisesRegex(ValueError, '短程试录.*录制分类'):
+                self.task.run()
+            lease.assert_not_called()
+
+    def test_manual_generic_recording_uses_no_material_or_automatic_navigation(self):
+        from src.daily_flow.modules import harvest_materials
+        from src import workshop_route_data
+        self.task.config.update({ui.MANUAL:False, ui.MATERIAL:'请选择材料'})
+        with patch.object(harvest_materials,'require_catalog',return_value=()) as catalog:
+            data = self.record_manual(routes.GENERIC)
+            catalog.assert_called_once_with(map_only=True)
+        self.assertIsNone(data.get('material_id'))
+        self.assertEqual(workshop_route_data.portable(data)['material'], routes.GENERIC)
+        self.assertEqual(self.task.config[ui.MATERIAL], '请选择材料')
+
+    def record_manual(self, material):
         from src.daily_flow.modules import harvest_run as hr, gather_motion
-        from src import workshop_routes as lib
         t,w=self.task,self.world
-        t.config.update({ui.MODE:ui.GUIDE,ui.MATERIAL:'金枝槲寄生'})
-        self.assertTrue(t.config[ui.MANUAL])
+        t.config.update({ui.MODE:ui.GUIDE,ui.RECORD_CATEGORY:material})
         w.target=11
         frames=iter(shot(0,y) for y in [0,0,1,2,3,4,5,6,7,8])
         with patch.object(hr,'Run') as factory, patch.object(ui,'f7',side_effect=[False]*7+[True]+[False]*10), \
              patch.object(hr.harvest_materials,'breakthrough_materials',
-                          return_value={'金枝槲寄生':[dict(u=2.,v=3.)]}), \
+                          return_value={'金枝槲寄生':[dict(u=2.,v=3.)]}) as markers, \
              patch.object(ui,'monotonic',side_effect=(i/2 for i in range(100))), \
              patch.object(gather_motion,'read_buttons',side_effect=lambda *_:('move_forward',)):
             session=factory.return_value
@@ -485,22 +574,80 @@ class EntryTests(TestCase):
                 t.run()
             session.recording_start.assert_not_called()
             session.jump.assert_not_called()
+            session.prepare_minimap.assert_called_once()
+            if material == routes.GENERIC:
+                markers.assert_not_called()
+            else:
+                markers.assert_called_once_with()
             self.assertEqual(session.wait_for_landing.call_count,2)
         d=routes.load(1,'轨迹')
+        self.assertEqual(d['material'],material)
         self.assertEqual(d['destination'],'入口甲')
         self.assertIsNone(d['target_id'])
         self.assertNotIn('markers',d)
         self.assertIsNone(d['target_xyz'])
         self.assertEqual(d['start_world_xyz'],[123.,456.,None])
         self.assertTrue(any(e['action']=='move_forward' and e['duration_ms']>0 for e in d['events'] if e['type']=='press'))
+        return d
+
+    def test_manual_port_recording(self):
+        from src import workshop_routes as lib
+        self.assertTrue(self.task.config[ui.MANUAL])
+        d=self.record_manual('金枝槲寄生')
         with patch.object(lib,'catalog',return_value=({d['material']},{d['destination']})):
             self.assertEqual(lib.read(routes.folder(1)/'轨迹.json')['events'],d['events'])
+
+    def test_route_page_keeps_both_old_keys_for_one_manual_recording(self):
+        from src import workshop_routes as lib
+        from src.daily_flow.modules import atlas_points, atlas_icons
+        t = self.task
+        t.route_file = routes.ROOT/'gather-routes.json'
+        data = self.record_manual('金枝槲寄生')
+        file = routes.folder(1)/'轨迹.json'
+        original = file.read_bytes()
+        ports = {data['destination']: dict(x=123., y=456.)}
+        with (patch.object(lib, 'catalog', return_value=({data['material']}, set(ports))),
+              patch.object(atlas_points, 'selectable', return_value=ports),
+              patch.object(atlas_icons, 'has_template', return_value=True)):
+            local = next(lib.library())[0]
+            portable = lib.shared.portable(data)
+            lib.save_shared(portable)
+            order = SimpleNamespace(selected_route_keys=lambda: [lib.identity(portable)])
+            row, = t.route_rows(order)
+            self.assertTrue(row.checked)
+            t.config[ui.JSON_ROUTES] = [local]
+            same, = t.route_rows()
+            self.assertTrue(same.checked)
+            self.assertEqual(same.key, row.key)
+            self.assertEqual(file.read_bytes(), original)
+
+    def test_manual_route_is_available_locally_as_portable_data_and_deduplicates_download(self):
+        from src import workshop_routes as lib
+        from src.tasks import WorkshopRouteTask as run
+        from src.daily_flow.modules import atlas_points, atlas_icons
+        d=self.record_manual('金枝槲寄生')
+        recorded = routes.folder(1)/'轨迹.json'
+        original = recorded.read_bytes()
+        ports = {d['destination']:dict(x=123.,y=456.)}
+        with (patch.object(lib,'catalog',return_value=({d['material']},set(ports))),
+              patch.object(atlas_points,'selectable',return_value=ports),
+              patch.object(atlas_icons,'has_template',return_value=True) as icons):
+            pure=lib.shared.portable(d)
+            expected={lib.identity(pure):pure}
+            self.assertEqual(run.downloaded(),expected)
+            self.assertNotIn('origin',pure)
+            self.assertNotIn('events',pure)
+            lib.save_shared(pure)
+            self.assertEqual(run.downloaded(),expected)
+            icons.return_value=False
+            self.assertEqual(run.downloaded(),{})
+        self.assertEqual(recorded.read_bytes(),original)
 
     def test_guided_continuous_save(self):
         from src.daily_flow.modules import harvest_run as hr
         from src import harvest_overlay
         t,w = self.task,self.world
-        t.config.update({ui.MODE:ui.GUIDE,ui.MANUAL:False,ui.MATERIAL:'金枝槲寄生'})
+        t.config.update({ui.MODE:ui.GUIDE,ui.MANUAL:False,ui.RECORD_CATEGORY:'金枝槲寄生'})
         target=dict(name='金枝槲寄生',id='1108006',x=1,y=2,z=3,u=4,v=5)
         w.target=11
         keys = ([False]*7+[True,True,True,False,False,False])*2
@@ -542,7 +689,7 @@ class EntryTests(TestCase):
     def test_f10_between_segments_never_teleports_again(self):
         from src.daily_flow.modules import harvest_run as hr
         t = self.task
-        t.config.update({ui.MODE:ui.GUIDE,ui.MANUAL:False,ui.MATERIAL:'金枝槲寄生'})
+        t.config.update({ui.MODE:ui.GUIDE,ui.MANUAL:False,ui.RECORD_CATEGORY:'金枝槲寄生'})
         target = dict(name='金枝槲寄生',id='1108006',u=4,v=5)
         with patch.object(hr,'Run') as factory, patch.object(t,'_start'), patch.object(t,'_record') as save:
             session = factory.return_value

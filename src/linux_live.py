@@ -342,6 +342,71 @@ class LinuxLiveInput:
         turn(self, round(step / divisor), guard)
         return 'turned'
 
+    def training_aim_sweep_available(self):
+        return not self.is_background
+
+    def training_aim_sweep(self, direction, guard, observe, *, max_seconds=10.0, speed=None):
+        """通过 libei 相对横移连续平滑对中，并行观察；命中或到时立即停止。"""
+        from contextvars import copy_context
+        from src.daily_flow.training_aim import check_aim_sweep
+        sign, speed = check_aim_sweep(direction, guard, observe, max_seconds, speed,
+                                      self.size, bool(supported_size(self.size)))
+        if self.is_background:
+            raise RuntimeError('后台输入模式不支持历练连续对中，未调整视角')
+        self.point = None
+        guard()
+        self.clickable()
+        max_units = max(1, int(round(speed * max_seconds)))
+        stop_event = threading.Event()
+        worker_error: list[BaseException | None] = [None]
+
+        def rotate():
+            moved = 0
+            started = time.monotonic()
+            try:
+                with self._emulation_scope():
+                    while not stop_event.is_set() and moved < max_units:
+                        guard()
+                        self.clickable()
+                        target = min(max_units, int((time.monotonic() - started + 0.016) * speed))
+                        delta = min(40, target - moved)
+                        if delta > 0:
+                            self.move_relative(sign * delta, 0)
+                            moved += delta
+                        if stop_event.wait(0.012):
+                            break
+            except BaseException as exc:
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=copy_context().run, args=(rotate,), daemon=True,
+                                   name='ok-sp-training-smooth-aim')
+        rotator.start()
+        answer = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                answer = observe()
+                if answer is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(1.0)
+        if rotator.is_alive():
+            rotator.join(.5)
+        if rotator.is_alive():
+            raise RuntimeError('历练连续转向线程未按时停止，已停止输入')
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        if answer is not None:
+            return answer
+        return observe()
+
     def center_cursor(self, units, guard):
         """libei 相对位移不撞屏边，无需绝对回中；仅做守卫与 70ms 间隔防游戏甩鼠标放大。"""
         if not supported_size(self.size):
@@ -439,7 +504,7 @@ class LinuxLiveInput:
         elif keys in (('f',), ('1',), ('2',), ('3',)):
             allowed = (seconds == 0.06 and release_when is None
                        or keys == ('f',) and seconds == 2.2 and callable(release_when))
-        elif keys == ('esc',):
+        elif keys in (('esc',), ('v',), ('m',)):
             allowed = seconds == 0.06 and release_when is None
         elif keys in (('a',), ('d',)):
             allowed = seconds == 0.12 and release_when is None
@@ -447,11 +512,57 @@ class LinuxLiveInput:
             allowed = 0 < seconds <= 1.2 and (release_when is None or callable(release_when))
         elif keys in (('w',), ('w', 'a'), ('w', 'd')) and release_when is not None:
             allowed = callable(release_when) and 0 < seconds <= 6.0
+        elif keys == ('w', 'shift') and release_when is not None:
+            allowed = callable(release_when) and 0 < seconds <= 12.0
         else:
             allowed = keys in (('w',), ('w', 'a'), ('w', 'd'), ('w', 'shift')) and 0 < seconds <= 0.12
         if not allowed:
             raise RuntimeError('不支持的操作')
         self._guarded_activity_keys(keys, seconds, guard, release_when)
+
+    def activity_tap_during_hold(self, key, guard, *, down_time=0.06):
+        """在 activity_keys 长按移动期间点按独立交互键（如奔跑中按 F 领奖）。"""
+        from src.daily_flow.key_runtime import activity_tap_during_hold, check_activity_tap
+        check_activity_tap(key, down_time)
+        activity_tap_during_hold(self._key_controller, key, guard, down_time=down_time,
+                                 before_press=self.check)
+
+    def run_route_action(self, direction, extra, guard, next_keys):
+        """定位跟随期间维持按键组合。只允许前台移动、空格与 Shift。"""
+        from contextlib import ExitStack
+        if self.is_background:
+            raise RuntimeError('动作回放只支持前台')
+        guard()
+        self.clickable()
+        current = (direction, extra)
+        until = time.monotonic() + 11
+        held = {}
+        with ExitStack() as cleanup:
+            while current:
+                guard()
+                if time.monotonic() >= until:
+                    raise RuntimeError('连续动作超时，已停止')
+                step, modifiers = current
+                if (step not in ('', 'w', 'a', 's', 'd', 'wa', 'wd') or (step == '' and not modifiers)
+                        or modifiers not in ((), ('space',), ('shift',), ('shift', 'space'))):
+                    raise RuntimeError('无效移动组合')
+                wanted = tuple(step) + modifiers
+                for key in list(held):
+                    if key not in wanted:
+                        held.pop(key).close()
+                for key in wanted:
+                    if key in held:
+                        continue
+                    guard()
+                    controller, code = self._key_controller(key)
+                    held[key] = cleanup.enter_context(ExitStack())
+                    held[key].callback(controller.release, code)
+                    controller.press(code)
+                time.sleep(0.008)
+                before = time.monotonic()
+                current = next_keys(step)
+                if time.monotonic() - before > 0.6:
+                    raise RuntimeError('移动动作取位过慢，已停止')
 
     def run(self, keys, seconds, guard, release_when):
         """按住方向键跑到 release_when 成立或时间到。"""

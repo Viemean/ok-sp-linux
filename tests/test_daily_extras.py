@@ -365,18 +365,18 @@ class ExtraTests(unittest.TestCase):
         self.assertEqual({key: daily_order.progress(daily)[key][:2] for key in ('邮件', HOTEL, VINE)},
                          {'邮件': ('done', '已完成'), HOTEL: ('done', '原因'), VINE: ('done', '原因')})
 
-    def test_order_keeps_them_behind_the_daily_items(self):
+    def test_partial_order_preserves_positions_among_daily_items(self):
         with patch.object(daily_order, 'shown', True):
             config = {}
-            daily_order.save(config, [HOTEL, '侦探行令', VINE, '邮件'])
+            selected = [HOTEL, '侦探行令', VINE, '邮件']
+            daily_order.save(config, selected)
             line = daily_order.arranged(config)
-            self.assertEqual(sorted(line[:len(daily_order.DAILY)]), sorted(daily_order.DAILY))
-            self.assertLess(line.index('侦探行令'), line.index('邮件'))
-            self.assertEqual([key for key in line if key in (VINE, HOTEL)], [HOTEL, VINE])
-            self.assertEqual(sorted(line[len(daily_order.DAILY):]), sorted(extras.TASKS))
+            self.assertCountEqual(line, daily_order.DEFAULT)
+            self.assertEqual([key for key in line if key in selected], selected)
             config.update({HOTEL: True, VINE: True, COFFEE: False, IDLE: '是'})
             self.assertEqual(extras.chosen(config), [HOTEL, VINE])
-        self.assertEqual(extras.chosen(config), [VINE, HOTEL])      # 原版界面按默认先后
+        with patch.object(daily_order, 'shown', False):
+            self.assertEqual(extras.chosen(config), [VINE, HOTEL])      # 原版界面按默认先后
 
     def test_every_one_has_an_id_and_a_task(self):
         self.assertEqual(list(extras.TASKS), list(daily_order.EXTRAS.values()))
@@ -543,7 +543,7 @@ class HomeTests(unittest.TestCase):
 @unittest.skipUnless(HAS_OK, '需要 OK 和 numpy')
 class ClaimAgainTests(unittest.TestCase):
     """都做完以后，足迹和侦探行令再领一次，结果并进同一份报告。"""
-    def play(self, second, *, extras_done=True, **config):
+    def play(self, second, *, extras_done=True, setup=None, **config):
         from src.tasks import DailyUnifiedTask as module
         INTERRUPTIONS.clear()
         task, rounds = module.DailyUnifiedTask(executor=MagicMock(), app=None), []
@@ -554,12 +554,102 @@ class ClaimAgainTests(unittest.TestCase):
 
         def orchestrator(daily, modules, *args, **kwargs):
             rounds.append(([m.module_id for m in modules], getattr(daily, 'daily_aside', False)))
+            if setup and len(rounds) == 1:
+                args[0].journal.assert_clear = lambda: None
+                setup(task, rounds)
             return NS(run=lambda: first if len(rounds) == 1 else second)
         with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
              patch.object(module, 'ActionJournal'), patch.object(module.DailyUnifiedTask, 'check_runtime'), \
              patch.object(module.extras, 'run', return_value=extras_done):
             task.run()
         return rounds, first, dict(task.info)
+
+    def test_classic_restore_guards_auto_exit(self):
+        from src import daily_shutdown
+        from src.daily_flow import battle_mode as mode
+        from src.daily_flow.window_retry import blocked, hard_stop
+        from src.tasks.DailyUnifiedTask import og
+
+        bound = dict(hwnd=42, pid=123, create_time=1, session_id=2, game_path='game')
+        done = ModuleStatus.COMPLETED
+        for event in ('正常', '此前遮挡已恢复', '键鼠', '失焦', '接管', 'F10'):
+            def setup(task, rounds):
+                if event == '此前遮挡已恢复':
+                    blocked('此前遮挡')
+                og.executor.current_task = task
+                task._enabled = True
+                task._restore_mode = 7
+                task.start_time = object()
+                task.executor.paused = False
+                task.executor.exit_event.is_set.return_value = False
+                task.executor.exit_after_task = False
+                task.executor.interaction.foreground_input.return_value = NS(
+                    identity=7, hwnd_window=NS(visible_monitors=[]))
+
+            def restore(task, *args, check, **kwargs):
+                if event == '键鼠':
+                    player.any_input = True
+                elif event == '失焦':
+                    raise blocked('失焦')
+                elif event == 'F10':
+                    task._f10_run = task.start_time
+                    mode.check_key_runtime(task)
+                elif event == '接管':
+                    raise hard_stop(event)
+                check()
+
+            with self.subTest(event=event), patch('src.windows._capture_bound_game_info', return_value=bound), \
+                 patch.object(og, 'global_config', NS(get_config=lambda _: {daily_shutdown.SWITCH: True}), create=True), \
+                 patch.object(og, 'executor', NS(exit_event=NS(is_set=lambda: False)), create=True), \
+                 patch('src.daily_flow.player_input.PlayerInput') as listen, \
+                 patch.object(mode, 'ensure_simple', side_effect=restore) as change, \
+                 patch('psutil.Process') as process, patch('ok.core.events.communicate.quit.emit') as quit:
+                player = listen.return_value.__enter__.return_value
+                player.any_input = False
+                game = process.return_value
+                game.create_time.return_value = bound['create_time']
+                _, report, _ = self.play(self.later(done, done), setup=setup, **{mode.RESTORE: True})
+                change.assert_called_once()
+                self.assertEqual(report.overall_status, 'completed')
+                expected = (1, 1) if event in ('正常', '此前遮挡已恢复') else (0, 0)
+                self.assertEqual((game.kill.call_count, quit.call_count), expected)
+                if event == '此前遮挡已恢复':
+                    self.assertEqual(INTERRUPTIONS.blocked, '此前遮挡')
+
+    def test_interrupted_put_back_after_last_claim_keeps_completion(self):
+        from src.daily_flow import battle_mode as mode
+        from src.daily_flow.window_retry import hard_stop
+        from src.tasks.DailyUnifiedTask import HEADLINE
+        done = ModuleStatus.COMPLETED
+        _, original, baseline = self.play(self.later(done, done))
+        for key in ('F10', '左键'):
+            reached = []
+
+            def setup(task, rounds):
+                task._restore_mode = 7
+                task.start_time = object()
+                task.executor.paused = False
+                task.executor.exit_event.is_set.return_value = False
+                task.executor.exit_after_task = False
+
+                def check():
+                    reached.append(len(rounds))
+                    if key == 'F10':
+                        task._f10_run = task.start_time
+                        mode.check_key_runtime(task)
+                    raise hard_stop(key)
+
+                native = NS(identity=7, check=check, hwnd_window=NS(visible_monitors=[]))
+                task.executor.interaction.foreground_input.return_value = native
+
+            with patch('src.daily_flow.player_input.PlayerInput') as listen:
+                listen.return_value.__enter__.return_value.any_input = False
+                rounds, report, info = self.play(self.later(done, done), setup=setup, **{mode.RESTORE: True})
+            self.assertEqual(reached, [2])
+            self.assertEqual(report.overall_status, 'completed')
+            self.assertEqual(info[HEADLINE], baseline[HEADLINE])
+            self.assertEqual(info['操作模式'], mode.REMINDER)
+            self.assertIn(key, INTERRUPTIONS.hard_stop)     # 改回途中的急停一直算数
 
     def later(self, roam, detective):
         report = DailyReport.create().finish('completed')

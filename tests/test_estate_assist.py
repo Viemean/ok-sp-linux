@@ -17,7 +17,7 @@ try:
     from src.daily_flow.failure import note_cause
     from src.daily_flow.frame_gate import FrameGate, read_frame
     from src.daily_flow.journal import ARCHIVE_DIR_NAME, ActionJournal, _ACTION_CHECK
-    from src.daily_flow import estate_runner
+    from src.daily_flow import estate_runner, page_run
     from src.daily_flow.modules import estate, estate_assist as assist, estate_assist_ui as ui, gift_ui
     from src.daily_flow.orchestrator import DailyOrchestrator
     from src.daily_flow.report import DailyReport
@@ -266,7 +266,8 @@ class Fakes(unittest.TestCase):
                 raise signal()
             return game.shoot(run.gate, run.task, run.native, run.guard) if game.shoot else game.picture()
         patches = ExitStack()
-        for owner, names in ((assist, dict(monotonic=lambda: game.now, check_key_runtime=lambda task: None)),
+        for owner, names in ((assist, dict(monotonic=lambda: game.now)),
+                             (page_run, dict(check_key_runtime=lambda task: None)),
                              (assist.EstateAssistRun, dict(frame=frame)), (ui, dict(read=game.read)), (gift_ui, dict(read=game.read))):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
@@ -298,6 +299,39 @@ class Fakes(unittest.TestCase):
 
 @unittest.skipIf(assist is None, '需要 NumPy 与 OpenCV')
 class DispatchTests(Fakes):
+    def test_loading_then_slow_city_confirmation_is_not_lost(self):
+        game = Game('召回', '召回')
+        game.page = 'estate'
+        task, native, lease, gateway = self.fakes(game)
+        run = assist.EstateAssistRun(task, native, lease, gateway)
+        loading = True
+
+        def place(frame):
+            nonlocal loading
+            if game.page == 'city':
+                game.now += 3
+                if loading:
+                    loading = False
+                    return None
+            return game.read_estate(task, frame, .75)[0].page
+
+        with self.patched(game), patch.object(run, 'place', place):
+            self.assertEqual(run.leave(), HOME)
+        self.assertEqual(game.escapes, 3)
+
+    def test_stuck_estate_reports_page_and_does_not_restart_escape_budget(self):
+        game = Game('召回', '召回')
+        original = game.esc
+        def stuck(guard):
+            if game.page != 'estate':
+                return original(guard)
+            guard()
+            game.escapes += 1
+        game.esc = stuck
+        result = self.play(game)
+        self.assertIn('最后确认：' + ESTATE, result.note)
+        self.assertEqual(game.escapes, 6)  # 打开主菜单一次，返回最多五次
+
     def test_everything_busy_ends_without_opening_the_overview(self):
         game = Game('召回', '召回')
         self.check(self.play(game), ModuleStatus.SKIPPED_NO_WORK, f'{NONE}；{NO_PLACE}')
