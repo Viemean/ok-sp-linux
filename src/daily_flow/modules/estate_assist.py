@@ -52,14 +52,14 @@ class EstateAssistRun(PageSession):
         if self.task.config.get(ENABLED) is not True:
             raise RuntimeError('地产协助已关闭，停止派人')
 
-    def wait(self, check, seconds, missing=None):
+    def wait(self, check, seconds, missing=None, *, matches=same):
         """连续两帧结果相同才算数，读得再慢也至少看两帧。超时返回 None；给了 missing 就抛出。"""
         end, previous, seen = monotonic() + seconds, None, 0
         while seen < 2 or monotonic() < end:
             value, seen = check(self.frame()), seen + 1
             if self.gate.resumed:
                 previous, seen = None, 1
-            if value and previous and same(value, previous):
+            if value and previous and matches(value, previous):
                 return value
             previous = value
             self.task.sleep(.15)
@@ -211,22 +211,44 @@ class EstateAssistRun(PageSession):
     def claim(self):
         """点协助图标领取，再点「一键协助」让原来的人接着去。返回看到他们都在计时的总览。"""
         self.part, self.claimed = CLAIM, ''
-        task, report = self.task, lambda frame: ui.report(frame, self.task)
+        task = self.task
+        most_rows = 0
+
+        def report(frame):
+            # 从第一帧开始记，第二行可能只出现一次，不能等连续两帧相同才记行数。
+            nonlocal most_rows
+            rows = ui.report(frame, task)
+            most_rows = max(most_rows, len(rows))
+            return rows
+
+        def complete_report(frame):
+            rows = report(frame)
+            return rows if len(rows) == most_rows and all(row.name for row in rows) else ()
+
         # 打开总览时，看完最后一眼到按下之间正好完成的，报告已经弹出来了，不用再点
-        done = self.wait(report, .5) or self.submit(
-            'assist_claim', ESTATE, '协助奖励已领取', ui.ICON, lambda frame: ui.finished(frame, task),
-            lambda: self.wait(report, 15, '点了协助图标，没看到协助报告'))
-        done = self.wait(report, 5) or done     # 几处一起完成时，后面的行可能晚一点才出来
-        self.claimed = f'已领取{"、".join(row.name for row in done)}'
-        self.wait(lambda frame: ui.again(frame, task), 5, '协助报告上没认出「一键协助」，没有让原来的人接着去')
-        missing = '点了「一键协助」，没看到原来的人开始计时，没有再点'
+        if not self.wait(report, .5):
+            self.submit('assist_claim', ESTATE, '协助奖励已领取', ui.ICON, lambda frame: ui.finished(frame, task),
+                        lambda: self.wait(report, 15, '点了协助图标，没看到协助报告'))
+
+        # 报告弹出可以核实领取。续派还要等整份报告稳定，超时不能退回领取时的快照。
+        incomplete = '协助报告没有读全或内容有变化，没有让原来的人接着去'
+        done = self.wait(complete_report, 5, incomplete, matches=ui.same_report)
+        unchanged = False
 
         def ready(frame):
-            now = report(frame)
-            return (len(now) == len(done) and all(ui.same_team(one.faces, other.faces) for one, other in zip(now, done))
-                    and ui.again(frame, task))
+            nonlocal unchanged
+            unchanged = ui.same_report(complete_report(frame), done)
+            return unchanged and ui.again(frame, task)
 
+        button_ready = self.wait(ready, 5)
+        if not button_ready and not unchanged:
+            raise UnstableEvidence(incomplete)
+        self.claimed = f'已领取{"、".join(row.name for row in done)}'
+        if not button_ready:
+            raise UnstableEvidence('协助报告上没认出「一键协助」，没有让原来的人接着去')
+        missing = '点了「一键协助」，没看到原来的人开始计时，没有再点'
         started, previous = None, None
+        all_timed = False
 
         def trace(detail):
             nonlocal previous
@@ -244,21 +266,17 @@ class EstateAssistRun(PageSession):
             return ESTATE if state in (ui.FREE, ui.FULL) else None
 
         def counting(frame):
+            nonlocal all_timed
             view = ui.overview(frame, task)
             if not view:
                 trace('未读到总览次数和地产行')
                 return None
-            matched = [ui.running(view, row) for row in done]
+            all_timed = all(row.state == ui.RUNNING for row in view.rows)
+            assignment, detail = ui.match_running(view, done)
             rows = '、'.join(row.state for row in view.rows)
-            detail = f'总览 {view.count}，逐行 {rows}，报告 {len(done)} 处，奖励和头像均吻合 {sum(matched)} 处'
-            if not all(matched):
-                active = [row for row in view.rows if row.state == ui.RUNNING]
-                for i, (item, ok) in enumerate(zip(done, matched), 1):
-                    if not ok:
-                        reward = any(ui.alike(row.reward, item.reward) for row in active)
-                        detail += f'；报告第{i}处' + ('奖励吻合、头像不符' if reward else '未找到计时且奖励吻合的行')
-            trace(detail)
-            return view if all(matched) else None
+            trace(f'总览 {view.count}，逐行 {rows}，报告 {len(done)} 处，{detail}')
+            # 总览行相等不比较小图，另核对每支原队伍是否连续留在同一行。
+            return (view, assignment) if assignment is not None else None
 
         def receipt():
             nonlocal started
@@ -268,9 +286,11 @@ class EstateAssistRun(PageSession):
                 if self.wait(back, 15, missing) == ESTATE:
                     trace('已确认地产页，准备打开总览')
                     self.open_overview()
-                result = self.wait(counting, 10, missing)
+                result, _ = self.wait(counting, 10, missing)
             except UnstableEvidence:
                 trace(f'未连续核对成功，最后读数：{previous}')
+                if all_timed:
+                    raise UnstableEvidence('点了「一键协助」，总览各行都在计时，但未能连续两帧核实队伍头像和对应地产（奖励图或地名），没有再点') from None
                 raise
             trace('已连续确认原队伍计时')
             return result
@@ -294,14 +314,19 @@ class EstateAssistRun(PageSession):
 
     def fill(self, name):
         """逐张点角色卡，直到协助小队站满、「开始协助」亮起来，返回这支小队。点了没站上去的换下一张。"""
-        team = lambda frame: ui.team(frame, self.task)
+        def team(frame):
+            return ui.team(frame, self.task)
+
         for card in self.wait(lambda frame: ui.cards(frame, self.task), 5) or ():
             now = self.wait(team, 5, '选人页没有读全')
             if now.filled == len(ui.SLOTS):
                 break
             self.click('card', card, lambda frame: team(frame) == now)
             self.wait(lambda frame: (after := team(frame)) and after.filled > now.filled, 2)
-        full = lambda frame: now if (now := team(frame)) and now.filled == len(ui.SLOTS) and now.ready else None
+
+        def full(frame):
+            return now if (now := team(frame)) and now.filled == len(ui.SLOTS) and now.ready else None
+
         return self.wait(full, 3, f'「{name}」没有站满人，没有派出')
 
     def send(self, row, before):
@@ -331,7 +356,9 @@ class EstateAssistRun(PageSession):
                             and view.count == ui.Count(before.count.busy + 1, before.count.total)) else None
 
         def receipt():
-            back = lambda frame: self.at(ui.OVERVIEW)(frame) or self.settled(frame) and ESTATE
+            def back(frame):
+                return self.at(ui.OVERVIEW)(frame) or self.settled(frame) and ESTATE
+
             if self.wait(back, 15, missing) == ESTATE:
                 self.open_overview()
             return self.wait(counting, 10, missing)

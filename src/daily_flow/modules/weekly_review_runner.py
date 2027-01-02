@@ -1485,7 +1485,7 @@ class WeeklyReviewModule:
             home=True, actions=actions, verified=actions)
 
     def run(self, task, lease, gateway, *, keep_menu=False):
-        self.halt_on_failure = True
+        self.halt_on_failure = False        # 下面的前置检查没过时什么都没按，只跳过周本
         opened, self.opened = set(self.opened), ()
         config = getattr(task, 'config', None) or {}
         dungeon = self.dungeon if self.dungeon is not None else config.get(DUNGEON_KEY, DUNGEONS[0])
@@ -1514,6 +1514,7 @@ class WeeklyReviewModule:
                                 f'周本阶段「{stage}」无效或未适配：支持「{STAGE}」或 '
                                 f'{"、".join(STAGE_NAMES)}；未发送输入。', home=True)
 
+        self.halt_on_failure = True
         lease.assert_valid()
         gateway.journal.assert_clear()
         if gateway.expired():
@@ -1771,28 +1772,19 @@ class WeeklyReviewModule:
 
             self.remaining_after = view.remaining
             if self.expected_remaining is not None and view.remaining != self.expected_remaining:
-                home = escape_to_world()
-                return self._result(
-                    ModuleStatus.NOT_AUTHORIZED if home else ModuleStatus.NOT_RETURNED,
-                    f'周本恢复后详情页剩余次数为 {view.remaining}/{view.limit}，与上一场领奖后记录的 '
-                    f'{self.expected_remaining}/{view.limit} 不一致，已暂停（未沿用旧进度）。',
-                    home=home,
-                )
+                return give_up(f'周本恢复后详情页剩余次数为 {view.remaining}/{view.limit}，与上一场领奖后记录的 '
+                               f'{self.expected_remaining}/{view.limit} 不一致，已跳过周本（未沿用旧进度）。')
             try:
                 counts = ledger.observe(view, now=observed_at, run_progress=self.run_progress)
             except (OSError, ValueError) as error:
                 task._weekly_owner = ''
                 reason = type(error).__name__ if isinstance(error, OSError) else str(error)
-                home = escape_to_world()
-                return self._result(ModuleStatus.FAILED if home else ModuleStatus.NOT_RETURNED,
-                                    f'周本次数未能核对或保存（{reason}），未开战。', home=home)
+                return give_up(f'周本次数未能核对或保存（{reason}），未开战。')
             # 游戏只给总数。只要有一次对不上副本，就不能推断下一场仍在计划内。
             if counts is None or (self.plan_count is not None and view.remaining
                                   and sum(counts.values()) + view.remaining != view.limit):
-                home = escape_to_world()
-                return self._result(ModuleStatus.NOT_AUTHORIZED if home else ModuleStatus.NOT_RETURNED,
-                                    f'周本还剩 {view.remaining}/{view.limit} 次，无法确认这个账号本周各副本已领几次，'
-                                    '已暂停，请核对各副本领奖次数。', home=home)
+                return give_up(f'周本还剩 {view.remaining}/{view.limit} 次，无法确认这个账号本周各副本已领几次，'
+                               '已跳过周本，请核对各副本领奖次数后手动打。')
             self.dungeon_claims = counts.get(dungeon, 0)
             if not view.remaining or (self.plan_count is not None and self.dungeon_claims >= self.plan_count):
                 home = escape_to_world()
@@ -1919,7 +1911,7 @@ class WeeklyReviewModule:
                 raise
             reason = str(error)
             if not isinstance(error, RuntimeError):
-                if not actions:
+                if not (actions or start.possible):
                     raise
                 logging.getLogger(__name__).exception('重案回顾开战后出错')
                 reason = f'{type(error).__name__}: {error}'
@@ -1930,11 +1922,11 @@ class WeeklyReviewModule:
                 return self._result(ModuleStatus.UNCERTAIN,
                                     f'已点击「开始战斗」：{reason}；结果不明，未再发送输入，需人工核对。',
                                     home=False, actions=actions)
+            if start.possible:  # 可能已经按下去了，不管被什么打断，都不知道开没开打
+                return self._result(ModuleStatus.UNCERTAIN,
+                                    f'点击「开始战斗」时被打断，未确认有没有开打：{reason.rstrip("。")}；'
+                                    '不自动重试，需人工核对。', home=False)
             if INTERRUPTIONS.resumable():
-                if start.possible:
-                    return self._result(ModuleStatus.UNCERTAIN,
-                                        f'点击「开始战斗」时被弹窗或失焦打断，未确认有没有开打：{error}；'
-                                        '不自动重试，需人工核对。', home=False)
                 # 还没开打：编排器等窗口恢复后会重进，从停着的那一页退回大世界再走一遍。
                 self.opened = tuple(opened)
                 reason = reason.rstrip('。') + '；这一场还没开打，没有消耗精力和次数'

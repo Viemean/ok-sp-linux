@@ -2,6 +2,7 @@
 
 玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；按启停热键停止（默认 F9）。"""
 from contextlib import contextmanager
+import inspect
 
 from ok import TriggerTask
 from ok.ui.qt.kit import icon
@@ -67,10 +68,34 @@ class Assist(TriggerTask):
         window = getattr(self.executor.method, 'hwnd_window', None)
         return bool(window and getattr(window, 'exists', False))
 
+    def _remote_desktop(self):
+        method = getattr(self.executor, 'method', None)
+        window = getattr(method, 'hwnd_window', None)
+        dm = getattr(window, 'device_manager', None) or getattr(self.executor, 'device_manager', None)
+        if dm is None:
+            try:
+                from ok import og
+                dm = getattr(og, 'device_manager', None)
+            except Exception:
+                dm = None
+        return bool(getattr(dm, 'in_child_session', False))
+
     def acquire_input(self):
         if self.wants_background():
             return self.executor.interaction.background_input()
-        return self.executor.interaction.foreground_input()
+        foreground = self.executor.interaction.foreground_input
+        try:
+            params = inspect.signature(foreground).parameters
+            supports = 'no_steal_focus' in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports = False
+        if supports:
+            return foreground(no_steal_focus=True)
+        if self._remote_desktop():
+            raise RuntimeError('当前输入驱动不支持不抢焦点模式，远程桌面下不在前台时不强制切窗。')
+        return foreground()
 
     def picture(self):
         from src.resolution import normalize_frame, unsupported_reason
@@ -101,8 +126,12 @@ class Assist(TriggerTask):
         INTERRUPTIONS.clear()
         try:
             with acquire_window_lease() as lease:
+                if not self.can_run_window():
+                    return False
                 if self.rebind or not self._bound:
                     self.executor.interaction.on_run()  # OK 只替普通任务调用；不调就不会绑定游戏窗口
+                if not self.can_run_window():
+                    return False
                 native = self.acquire_input()
                 self._bound = True
                 try:

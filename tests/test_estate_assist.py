@@ -3,7 +3,6 @@ from tests.test_pending_records import snapshot, next_round
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import cache
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -66,6 +65,7 @@ class Game:
         self.opened = opened                    # 点开后其实是哪一行的选人页
         self.swap, self.moved = swap, moved     # 开始计时后换成了别人；人是从哪一行调来的，那一行空了
         self.done, self.back, self.shown = done, (), 0.     # 哪几行完成了等着领；协助报告上的几行，什么时候弹出来的
+        self.report_rewards = {}                # 报告和总览显示的奖励图可能不同
         self.again, self.one_key = again, one_key   # 点「一键协助」以后到哪一页；那个按钮上的字
         self.trouble = None                     # (什么时候, 异常)，只出一次
         self.shoot = None                       # 要试真的取帧时，从这里取画面
@@ -125,7 +125,7 @@ class Game:
         if self.page == 'report':
             for row, y in self.report():
                 frame[296+y:320+y, 557:645] = 255       # 地产名是亮的
-                stamp(frame, (556, 376+y), 100+row)
+                stamp(frame, (556, 376+y), self.report_rewards.get(row, 100+row))
                 for x, person in zip((1089, 1209), self.rows[row].team):
                     stamp(frame, (x, 351+y), person)
             return frame
@@ -155,7 +155,10 @@ class Game:
             self.lost.discard(name)
             return
         x, y = point
-        at = lambda left, top, right, bottom: left < x < right and top < y < bottom
+
+        def at(left, top, right, bottom):
+            return left < x < right and top < y < bottom
+
         if self.page == 'menu' and at(318, 552, 507, 623):
             self.page = 'city'
         elif self.page == 'city' and at(414, 556, 631, 619):
@@ -530,7 +533,7 @@ class ClaimTests(Fakes):
     def test_repeat_return_matches_overview_or_settled_estate(self):
         run = assist.EstateAssistRun(NS(log_info=self.logs.append), None, None, None)
         report = [NS(name=ESTATES[0])]
-        run.wait = Mock(side_effect=[report, report, True, ui.OVERVIEW, None])
+        run.wait = Mock(side_effect=[report, report, True, ui.OVERVIEW, (Mock(), (0,))])
         run.submit = lambda *args: args[-1]()
         run.claim()
         back = run.wait.call_args_list[-2].args[0]
@@ -570,6 +573,248 @@ class ClaimTests(Fakes):
         self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
         self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again'])
         self.assertEqual(self.kept()[0], 'assist_again')
+
+    def test_repeat_remembers_even_one_frame_with_a_second_report_row(self):
+        report = ui.report
+        for counts in ((1, 2, 1, 1), (1, 1, 2, 1, 1), (1, 1, 1, 1, 2, 1, 1)):
+            with self.subTest(counts=counts):
+                game = Game('召回', '召回', done=(0, 1), again='overview', swap=[7, 8])
+                game.report = lambda: [(row, 165*i) for i, row in enumerate(game.back)]
+                sequence = iter(counts)
+
+                def flicker(frame, task):
+                    rows = report(frame, task)
+                    return rows[:next(sequence, 1)] if rows else rows
+
+                with patch.object(ui, 'report', flicker):
+                    result = self.play(game)
+                self.assertNotIn('again', game.clicks)
+                self.assertEqual((result.status, result.verified_actions), (ModuleStatus.PARTIAL, 1))
+                self.assertEqual(game.clicks.count('claim'), 1)
+                self.assertNotIn('原来的人接着去了', result.note)
+                self.assertNotIn('已领取滨河公园', result.note)
+
+    def test_repeat_rejects_dark_or_unnamed_report_rows_above_and_below(self):
+        for row, defect in ((1, '暗行'), (1, '缺地名'), (0, '缺地名'), (1, '只有奖励'), (1, '缺头像')):
+            with self.subTest(row=row, defect=defect):
+                game = Game('召回', '召回', done=(0, 1), again='overview')
+                game.report = lambda: [(i, 165*i) for i in game.back]
+                words, screenshot = game.words, game.picture
+
+                def partial_words():
+                    if game.page == 'report' and defect in ('缺地名', '只有奖励'):
+                        return [word for word in words() if word[0] != ESTATES[row]]
+                    return words()
+
+                def partial_picture():
+                    frame = screenshot()
+                    if game.page == 'report':
+                        y = 165 * row
+                        if defect == '暗行':
+                            frame[290+y:420+y, 500:1300] //= 2
+                        if defect in ('只有奖励', '缺头像'):
+                            frame[313+y:389+y, 1050:1250] = 46
+                    return frame
+
+                game.words, game.picture = partial_words, partial_picture
+                result = self.play(game)
+                self.assertNotIn('again', game.clicks)
+                self.assertEqual((result.status, result.verified_actions), (ModuleStatus.PARTIAL, 1))
+                self.assertNotIn('已领取滨河公园', result.note)
+
+    def test_repeat_allows_faint_background_texture_and_partial_dim_traces(self):
+        yy, xx = np.indices((130, 800))
+        faint_map = (46 + ((yy + xx) % 4)).astype(np.uint8)[:, :, None]
+
+        # 空行处透出暗色地图约 1 级灰度起伏（暗头像与暗奖励纹理均会触发），无暗地名时不拦截，正常续派。
+        with self.subTest(case='空行微弱背景纹理'):
+            game = Game('召回', '召回', done=(0,), again='overview')
+            screenshot = game.picture
+
+            def textured_picture():
+                frame = screenshot()
+                if game.page == 'report':
+                    frame[455:585, 500:1300] = faint_map
+                return frame
+
+            game.picture = textured_picture
+            game.page = 'report'
+            sample = textured_picture()
+            y_empty = 307 + ui.DONE_STEP
+            self.assertTrue(any(ui._icon_texture(ui._cut(sample, x, y_empty + down), lit=False) for x, down in ui.DONE_FACES))
+            self.assertTrue(ui._icon_texture(ui._cut(sample, ui.DONE_REWARD[0], y_empty + ui.DONE_REWARD[1]), lit=False))
+            game.page = 'world'
+
+            result = self.play(game)
+            self.assertIn('again', game.clicks)
+            self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+            self.assertIn('已领取滨河公园，原来的人接着去了', result.note)
+
+        # 暗行缺地名仅有暗头像与暗奖励（未凑齐三项），不拦截点击，留到点击后与总览核对。
+        with self.subTest(case='暗行缺地名'):
+            game = Game('召回', '召回', done=(0, 1), again='overview')
+            game.report = lambda: [(i, 165*i) for i in game.back]
+            words, screenshot = game.words, game.picture
+            game.words = lambda: [word for word in words() if not (game.page == 'report' and word[0] == ESTATES[1])]
+
+            def dim_unnamed_picture():
+                frame = screenshot()
+                if game.page == 'report':
+                    frame[290+165:420+165, 500:1300] //= 2
+                return frame
+
+            game.picture = dim_unnamed_picture
+            result = self.play(game)
+            self.assertIn('again', game.clicks)
+            self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+            self.assertIn('已领取滨河公园，原来的人接着去了', result.note)
+
+    def test_repeat_waits_for_both_report_rows_to_return(self):
+        game = Game('召回', '召回', done=(0, 1), again='overview')
+        game.report = lambda: [(row, 165*i) for i, row in enumerate(game.back)]
+        report, counts = ui.report, iter((1, 2, 1, 1, 1, 1))
+
+        def flicker(frame, task):
+            rows = report(frame, task)
+            return rows[:next(counts, 2)] if rows else rows
+
+        with patch.object(ui, 'report', flicker):
+            result = self.play(game)
+        self.assertEqual((result.status, game.clicks.count('again')), (ModuleStatus.COMPLETED, 1))
+        self.assertIn('已领取滨河公园、仲夏夜宴会厅', result.note)
+
+    def test_name_fallback_rejects_an_unnamed_timed_overview_row(self):
+        game = Game('召回', '召回', done=(0,), again='overview')
+        game.report_rewards[0] = 999
+        words = game.words
+        game.words = lambda: [word for word in words() if not (game.page == 'overview' and word[0] == ESTATES[1])]
+        result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+        self.assertEqual((game.clicks.count('again'), self.kept()[0]), (1, 'assist_again'))
+
+    def test_one_changed_reward_needs_two_consecutive_name_and_team_matches(self):
+        game = Game('召回', '召回', '召回', total=3, done=(2, 0, 1), again='overview')
+        game.report = lambda: [(row, 165*i) for i, row in enumerate(game.back)]
+        overview = ui.overview
+
+        def changed_reward(frame, task):
+            view = overview(frame, task)
+            first, second, third = view.rows
+            # 报告第二处在总览第一行。第二帧队伍不符，必须重新等两帧。
+            faces = second.faces if read.call_count == 2 else first.faces
+            return replace(view, rows=(replace(first, reward=second.reward, faces=faces), second, third))
+
+        with patch.object(ui, 'overview', side_effect=changed_reward) as read:
+            result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(game.clicks.count('again'), 1)
+        self.assertIn('奖励和头像均吻合 2 处', self.logs[-2])
+        self.assertIn('地名和头像补核 1 处', self.logs[-2])
+
+    def test_changed_reward_cannot_use_ambiguous_names_wrong_team_or_missing_timer(self):
+        overview = ui.overview
+        for case in ('总览重名', '报告重名', '地名不同', '头像不同', '没有计时'):
+            with self.subTest(case):
+                game = Game('召回', '召回', done=(0, 1), again='overview')
+                if case == '报告重名':
+                    game.rows[1].name = ESTATES[0]
+
+                def changed_reward(frame, task):
+                    view = overview(frame, task)
+                    first, second = view.rows
+                    first = replace(first, reward=picture(200)[20:56, 20:56])
+                    if case == '总览重名':
+                        second = replace(second, name=first.name)
+                    if case == '报告重名':
+                        second = replace(second, name=ESTATES[1])
+                    if case == '地名不同':
+                        first = replace(first, name=ESTATES[2])
+                    if case == '头像不同':
+                        first = replace(first, faces=second.faces)
+                    if case == '没有计时':
+                        first = replace(first, timed=False)
+                    return replace(view, rows=(first, second))
+
+                with patch.object(ui, 'overview', changed_reward):
+                    result = self.play(game)
+                self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+                self.assertEqual((game.clicks.count('again'), self.kept()[0]), (1, 'assist_again'))
+                if case != '没有计时':
+                    self.assertIn('总览各行都在计时', result.note)
+                    self.assertIn('报告第1处奖励不符', self.logs[-1])
+
+    def test_two_reports_cannot_share_one_running_row(self):
+        game = Game('召回', '召回', done=(0, 0), again='overview')
+        result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+        self.assertEqual((game.clicks.count('again'), self.kept()[0]), (1, 'assist_again'))
+        self.assertIn('无法一一对应', self.logs[-1])
+
+    def test_repeat_rejects_busy_count_below_visible_running_rows(self):
+        for done in ((0, 1), (0,)):
+            with self.subTest(done=done):
+                game = Game('召回', '召回', total=3, done=done, again='overview')
+                words = game.words
+                game.words = lambda: [(text.replace('2/3', '1/3'), x, y) for text, x, y in words()]
+                result = self.play(game)
+                self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+                self.assertEqual((game.clicks.count('again'), self.kept()[0]), (1, 'assist_again'))
+                self.assertIn('总览 1/3', self.logs[-1])
+
+    def test_repeat_waits_for_two_frames_after_busy_count_recovers(self):
+        game = Game('召回', '召回', total=3, done=(0, 1), again='overview')
+        overview = ui.overview
+
+        def delayed_count(frame, task):
+            view = overview(frame, task)
+            return replace(view, count=ui.Count(1, 3)) if read.call_count <= 2 else view
+
+        with patch.object(ui, 'overview', side_effect=delayed_count) as read:
+            result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+        self.assertEqual((read.call_count, game.clicks.count('again')), (4, 1))
+
+    def test_repeat_needs_the_same_assignment_on_two_consecutive_frames(self):
+        overview = ui.overview
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                game = Game('召回', '召回', done=(0, 1), again='overview')
+
+                def swap_images(frame, task):
+                    view = overview(frame, task)
+                    if read.call_count == 1 or (not recover and read.call_count % 2):
+                        return view
+                    first, second = view.rows
+                    return replace(view, rows=(replace(first, reward=second.reward, faces=second.faces),
+                                               replace(second, reward=first.reward, faces=first.faces)))
+
+                with patch.object(ui, 'overview', side_effect=swap_images) as read:
+                    result = self.play(game)
+                self.assertEqual(game.clicks.count('again'), 1)
+                if recover:
+                    self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+                    self.assertEqual(read.call_count, 3)
+                else:
+                    self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+                    self.assertEqual(self.kept()[0], 'assist_again')
+
+    def test_repeat_rejects_two_possible_assignments(self):
+        game = Game('召回', '召回', done=(0, 1), again='overview')
+        game.rows[1].team = game.rows[0].team
+        game.report_rewards[1] = 100
+        overview = ui.overview
+
+        def identical_rewards(frame, task):
+            view = overview(frame, task)
+            first, second = view.rows
+            return replace(view, rows=(first, replace(second, reward=first.reward)))
+
+        with patch.object(ui, 'overview', identical_rewards):
+            result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+        self.assertEqual((game.clicks.count('again'), self.kept()[0]), (1, 'assist_again'))
+        self.assertIn('对应不唯一', self.logs[-1])
 
     def test_after_claiming_the_estate_that_is_still_free_gets_people(self):
         game = Game('召回', '协助', done=(0,))
@@ -616,11 +861,12 @@ class ClaimTests(Fakes):
         for case in (dict(again='swallowed'), dict(again='popup'), dict(swap=[7, 8])):  # 没反应；认不出的画面；回去的是别人
             with self.subTest(**case):
                 game = Game('召回', '召回', done=(0,), **case)
-                self.check(self.play(game), ModuleStatus.UNCERTAIN, '点了「一键协助」，没看到原来的人开始计时，没有再点；'
-                           '领取或派遣结果不明，本轮跳过；协助领取：已领取滨河公园', 2, 1)
+                reason = ('总览各行都在计时，但未能连续两帧核实队伍头像和对应地产（奖励图或地名）' if game.swap
+                          else '没看到原来的人开始计时')
+                note = f'点了「一键协助」，{reason}，没有再点；领取或派遣结果不明，本轮跳过'
+                self.check(self.play(game), ModuleStatus.UNCERTAIN, note + '；协助领取：已领取滨河公园', 2, 1)
                 self.assertEqual((game.clicks.count('again'), self.kept()), (1, ('assist_again', '原来的人接着去协助')))
-                self.assertEqual(self.info['协助领取'], '已领取滨河公园；点了「一键协助」，没看到原来的人开始计时，没有再点；'
-                                 '领取或派遣结果不明，本轮跳过')
+                self.assertEqual(self.info['协助领取'], '已领取滨河公园；' + note)
 
     def test_every_help_on_the_report_must_be_counting_again(self):
         game = Game('召回', '召回', done=(0, 1), swap=[7, 8])
@@ -638,11 +884,14 @@ class ClaimTests(Fakes):
     def test_the_page_is_read_once_more_right_before_each_press(self):
         def claimed(game): game.done = ()       # 玩家自己先领了，这时点图标只会打开总览
         def other(game): game.rows[0].team = [50, 7]
+        def renamed(game): game.rows[1].name = '另一处地产'
+        def reward(game): game.report_rewards[1] = 999
         def fewer(game): game.back = game.back[:1]
         def price(game): game.price = ('50', 1100, 989)
         for press, change, status, note, count in (
                 ('claim', claimed, ModuleStatus.FAILED, '', 0),
-                *(('again', change, ModuleStatus.PARTIAL, '；协助领取：已领取滨河公园、仲夏夜宴会厅', 1) for change in (other, fewer, price))):
+                *(('again', change, ModuleStatus.PARTIAL, '；协助领取：已领取滨河公园、仲夏夜宴会厅', 1)
+                  for change in (other, renamed, reward, fewer, price))):
             with self.subTest(change.__name__):
                 game = Game('召回', '召回', done=(0, 1))
                 submit = assist.EstateAssistRun.submit
@@ -882,7 +1131,10 @@ class HandoverTests(Fakes):
                 next_image.frame, next_image.result = game.blank, game.read_estate(None, None, .75)
                 return next_image.result
             return next_image
-        clock = lambda: game.now
+
+        def clock():
+            return game.now
+
         with (self.patched(game), patch.object(estate.EstateModule, '_next_image', staticmethod(reader)),
               patch.object(estate, 'monotonic', clock), patch.object(estate_runner, 'monotonic', clock)):
             return DailyOrchestrator(task, modules, ActionGateway(task, self.journal), config=task.config, clock=clock).run()
@@ -1046,7 +1298,9 @@ class HandoverTests(Fakes):
 @unittest.skipIf(assist is None, '需要 NumPy 与 OpenCV')
 class ReadingTests(unittest.TestCase):
     def read(self, function, *words, frame=None):
-        inside = lambda _frame, _task, area: [(text, (x, y)) for text, x, y in words if area[0] <= x < area[2] and area[1] <= y < area[3]]
+        def inside(_frame, _task, area):
+            return [(text, (x, y)) for text, x, y in words if area[0] <= x < area[2] and area[1] <= y < area[3]]
+
         with patch.object(ui, 'read', inside), patch.object(gift_ui, 'read', inside):
             return function(np.full((1080, 1920, 3), 46, np.uint8) if frame is None else frame, None)
 
@@ -1085,14 +1339,45 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(self.read(ui.report, name, frame=frame), ())       # 不在协助报告上
 
     def test_the_same_people_must_be_counting_at_the_same_estate(self):
-        cut = lambda seed: picture(seed)[20:56, 20:56]
+        def cut(seed):
+            return picture(seed)[20:56, 20:56]
+
+        def row(button='召回', reward=100, team=(1, 2)):
+            return ui.Row('读得不一样的名字', button, button == '召回', (0, 0), cut(reward), tuple(map(cut, team)))
+
         done = ui.Done('滨河公园', cut(100), (cut(1), cut(2)))
-        row = lambda button='召回', reward=100, team=(1, 2): ui.Row('读得不一样的名字', button, button == '召回', (0, 0), cut(reward),
-                                                                    tuple(map(cut, team)))
         for case, same in ((row(), True), (row(button='协助'), False), (row(reward=101), False), (row(team=(2, 1)), False),
                            (row(team=(1, 3)), False)):
             with self.subTest(case):
-                self.assertIs(ui.running(ui.Overview(ui.Count(1, 2), (row(reward=101, team=(5, 6)), case)), done), same)
+                rows = (row(reward=101, team=(5, 6)), case)
+                count = ui.Count(sum(item.state == ui.RUNNING for item in rows), 2)
+                self.assertIs(ui.running(ui.Overview(count, rows), done), same)
+
+    def test_report_with_a_flat_reward_template_cannot_be_locked(self):
+        faces = (picture(1)[20:56, 20:56],)
+        reward = picture(100)[20:56, 20:56].copy()
+        reward[4:-4, 4:-4] = 0
+        row = ui.Done(ESTATES[0], reward, faces)
+        self.assertFalse(ui.same_report((replace(row, reward=picture(999)[20:56, 20:56]),), (row,)))
+
+    def test_name_fallback_needs_a_readable_name_unique_even_among_idle_rows(self):
+        done = ui.Done(ESTATES[0], picture(100), (picture(1),))
+        row = ui.Row(done.name, '召回', True, (0, 0), picture(101), done.faces)
+        idle = ui.Row(done.name, '协助', False, (0, 1))
+        self.assertFalse(ui.running(ui.Overview(ui.Count(1, 2), (row, idle)), done))
+        for name in ('', '  '):
+            view = ui.Overview(ui.Count(1, 1), (replace(row, name=name),))
+            self.assertFalse(ui.running(view, replace(done, name=name)))
+
+    def test_primary_match_leaves_the_only_named_row_for_the_other_report(self):
+        first = ui.Row(ESTATES[0], '召回', True, (0, 0), picture(100), (picture(1),))
+        other = replace(first, name=ESTATES[1], point=(0, 1))
+        primary = ui.Done('读得不一样的名字', first.reward, first.faces)
+        fallback = ui.Done(first.name, picture(101), first.faces)
+        view = ui.Overview(ui.Count(2, 2), (first, other))
+        for reports, expected in (((primary, fallback), (1, 0)), ((fallback, primary), (0, 1))):
+            self.assertEqual(ui.match_running(view, reports)[0], expected)
+            self.assertFalse(ui.match_running(replace(view, rows=(first,)), reports)[0])
 
     def test_the_team_is_read_only_on_the_picking_page(self):
         frame = np.full((1080, 1920, 3), 46, np.uint8)
@@ -1199,7 +1484,9 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(ov.rows[0].faces, ())
         self.assertFalse(ui.same_team((), ()))
         # 3) 单人队与双人队不能混配
-        cut = lambda seed: picture(seed)[20:56, 20:56]
+        def cut(seed):
+            return picture(seed)[20:56, 20:56]
+
         self.assertFalse(ui.same_team((cut(1),), (cut(1), cut(2))))
         self.assertFalse(ui.same_team((cut(1), cut(2)), (cut(1),)))
 
