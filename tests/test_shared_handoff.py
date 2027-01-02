@@ -20,7 +20,8 @@ from src.daily_flow.failure import redact
 from src.daily_flow.idle_balance import Balance
 from src.daily_flow.journal import ActionJournal, PendingOperationError
 from src.daily_flow.modules import coffee, coffee_business, coffee_idle, coffee_reward, vine, vine_reward
-from src.daily_flow.report import DailyReport
+from src.daily_flow.report import DailyReport, format_results
+from src.daily_flow.reward_result import MISSED_REWARD
 from src.daily_flow.stop_outcome import Run, vine_result
 from src.daily_flow.window_retry import INTERRUPTIONS, WindowTemporarilyBlocked
 from tests import test_hotel_reward as hotel_sim, test_street_hunt as street, test_vine_campaign as campaign
@@ -185,7 +186,10 @@ class DailyHandoffTests(unittest.TestCase):
         def orchestrator(*args, **kwargs):
             rounds.append(cafe.page)
             return NS(run=lambda: first if len(rounds) == 1 else again)
-        clock = lambda: cafe.now
+
+        def clock():
+            return cafe.now
+
         self.extra = extra
         with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
                 patch.object(module, 'ActionJournal', self.journal), patch.object(extras, 'ActionJournal', self.journal), \
@@ -202,7 +206,7 @@ class DailyHandoffTests(unittest.TestCase):
                 patch.object(go_home, '_text', lambda *a: '咖啡工坊' if cafe.page == 'list' else ''), \
                 patch.object(go_home, '_ocr_boxes', cafe.words), \
                 patch('src.daily_flow.activities.monotonic', clock), patch('src.daily_flow.page_run.monotonic', clock), \
-                patch.object(coffee_idle, 'monotonic', clock):
+                patch.object(coffee_idle, 'monotonic', clock), patch.object(coffee_reward, 'monotonic', clock):
             daily.run()
         self.shared = daily.shared_budget
         self.mine = next(item for item in first.modules if item.title == key)
@@ -478,18 +482,76 @@ class DailyHandoffTests(unittest.TestCase):
         cafe.lost_receipt = True
         report, ran, claimed = self.play(IDLE, cafe, limit=20)
         self.assertEqual((self.mine.status, ran, claimed, report.pending), (ModuleStatus.UNCERTAIN, False, False, True))
-        self.assertTrue(self.journal().for_module('coffee').has_pending())
+        self.assertTrue(self.shared.idle_trip.pending)
+        self.assertFalse(self.journal().for_module('coffee').has_pending())
         self.assertEqual(cafe.clicks.count('coffee_claim'), 1)
 
-    def test_an_earlier_pending_record_does_not_continue(self):
-        self.journal().for_module('coffee').begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',
-                                                             '空闲行程 220 → 200，获得道具 20000', mutating=True))
-        for limit in (0, 300):
-            with self.subTest(limit=limit):
+    def test_coffee_mismatch_keeps_the_limit_and_finishes_free_rounds(self):
+        for key, config in ((COFFEE, {'领取次数': 3}), (IDLE, {'消耗模式': '部分', '部分领取次数': 3})):
+            with self.subTest(key=key):
+                self.setUp()
                 cafe = Cafe()
-                _, ran, claimed = self.play(IDLE, cafe, limit=limit)
-                self.assertEqual((self.mine.status, ran, claimed), (ModuleStatus.UNCERTAIN, False, False), self.mine.note)
-                self.assertEqual((cafe.rounds, cafe.clicks, cafe.balance), (0, [], 200))
+                paid = []
+                original = cafe.reward
+
+                def wrong(*args, **kwargs):
+                    if cafe.page == 'paid':
+                        paid.append(cafe.now)
+                        return coffee_reward.Reward('paid', cafe.balance, 350, 0, None, 20000)
+                    return original(*args, **kwargs)
+
+                cafe.reward = wrong
+                report, _, _ = self.play(key, cafe, limit=80, **config)
+                self.assertEqual((cafe.rounds, cafe.clicks.count('coffee_claim'), cafe.balance), (3, 1, 180))
+                self.assertGreater(paid[-1] - paid[0], 9.5)
+                self.assertLess(paid[-1] - paid[0], 10)
+                self.assertTrue(self.shared.idle_trip.pending)
+                self.assertEqual(self.shared.idle_trip.spent, 0)
+                self.assertTrue(self.extra.outcome.pending)
+                self.assertIn(MISSED_REWARD, self.extra.outcome.headline())
+                self.assertIn(MISSED_REWARD, format_results(report))
+                self.assertIn(MISSED_REWARD, report.to_observation().headline)
+                self.assertNotIn('已核验领取 1', self.mine.note)
+                if key == IDLE:
+                    self.assertEqual(cafe.page, 'world')
+
+    def test_a_previous_round_does_not_reduce_the_new_budget(self):
+        old = self.journal()
+        old.for_module('coffee').begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',
+                                                 '空闲行程 220 → 200', mutating=True))
+        cafe = Cafe()
+        self.play(IDLE, cafe, limit=20)
+        self.assertEqual((cafe.rounds, cafe.clicks.count('coffee_claim'), cafe.balance), (1, 1, 180))
+        self.assertTrue(old.coffee_reward().has_pending())
+
+    def test_idle_clear_still_exits_at_low_balance_after_a_missed_receipt(self):
+        cafe = Cafe(25)
+        original = cafe.reward
+
+        def missing(*args, **kwargs):
+            return None if cafe.page == 'paid' else original(*args, **kwargs)
+
+        cafe.reward = missing
+        self.play(IDLE, cafe, limit=80)
+        self.assertEqual((cafe.rounds, cafe.clicks.count('coffee_claim'), cafe.page), (1, 1, 'world'))
+        self.assertTrue(self.shared.idle_trip.pending)
+        self.assertEqual(self.shared.idle_trip.spent, 0)
+        self.assertIn(MISSED_REWARD, self.mine.note)
+
+    def test_change_to_shared_limit_during_uncertain_claim_prevents_restart(self):
+        cafe = Cafe()
+        original = cafe.reward
+
+        def changed(*args, **kwargs):
+            if cafe.page == 'paid':
+                self.extra.within.config[reward_budget.TRIP_LIMIT] = 300
+                return None
+            return original(*args, **kwargs)
+
+        cafe.reward = changed
+        with self.assertRaisesRegex(RuntimeError, '共享预算设置已变更'):
+            self.play(COFFEE, cafe, limit=80, 领取次数=3)
+        self.assertEqual((cafe.rounds, cafe.clicks.count('coffee_claim')), (1, 1))
 
     def test_changed_settings_stay_a_stop(self):
         cafe = Cafe()
@@ -646,7 +708,7 @@ class VineHandoffTests(SharesCase):
         self.journal.for_module('vine').begin(ActionPlan('vine', 'vine_reward', 'result', 'vine_claim', '空闲行程 240 → 235', mutating=True))
         game = self.play(preview('1/15', '消耗:5'), self.FREE, within=owner(0), begin=False)
         self.assertEqual((game.keys, game.task.vine_free), ([], ''))
-        self.assertIn('待核验', game.result)
+        self.assertIn('没看清结果', game.result)
 
     def test_the_reason_is_added_to_whatever_ended_the_free_run(self):
         ended = vine_result('红藤秘弈', '当前挑战已全部通关。未重复进入已通关挑战，请切换到下一位已解锁角色。', {}, Run())
@@ -676,6 +738,61 @@ class LossHandoffTests(unittest.TestCase):
 
 
 class HotelHandoffTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_OK, '需要 OK')
+    def test_until_empty_uses_verified_chests_and_stops_before_an_unaffordable_round(self):
+        from src.tasks import HotelTask as module
+        from src.daily_flow.modules import hotel_reward as reward
+
+        for limit, balance, reserve, expected in (
+                (119, 480, 0, 0), (240, 480, 0, 2), (None, 359, 0, 2), (480, 240, 1, 1)):
+            with self.subTest(limit=limit, balance=balance, reserve=reserve):
+                task = module.HotelTask(executor=MagicMock(), app=None)
+                task.config = {**task.default_config, '刷取次数': 0, '自动领取宝箱奖励': True, '领奖倍率': '双倍领取',
+                               '精力不足双倍时改领单倍': False}
+                task.sleep = Mock()
+                if limit is not None:
+                    config = {reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: limit, reward_budget.ENERGY_RESERVE: reserve}
+                    task.within = NS(config=config, shared_budget=reward_budget.SharedBudget.start(config))
+                native = NS(click_client=Mock())
+                journal = ActionJournal(Path(self.enterContext(TemporaryDirectory())) / 'pending.json')
+                room = (12, 12)
+
+                def run(task, native, lease, journal, receipt):
+                    self.assertLess(native.click_client.call_count, expected)
+                    energy = balance - native.click_client.call_count * 120
+                    quote = reward.Offer(energy, 480, 120, (1355, 760))
+                    with patch.object(reward, 'read_offer', return_value=quote), patch.object(reward, 'energy', return_value=None), \
+                            patch.object(reward, '_text', return_value='已获得'):
+                        spent, why = reward.claim_once(task, native, journal, Mock(), Mock(), receipt=receipt)
+                    self.assertEqual((spent, why), (120, ''))
+                    receipt.left = True
+                    receipt.won.add(room)
+                    receipt.claimed[room] = spent
+                    return '已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。'
+
+                with patch.object(module, 'run_hotel', run):
+                    result = task.run_flow(native, None, journal)
+                self.assertEqual(native.click_client.call_count, expected)
+                self.assertIs(failure.known_cause(result).kind, failure.Kind.FINISHED if expected else failure.Kind.NOT_RUN)
+                self.assertFalse(journal.has_pending())
+
+    @unittest.skipUnless(HAS_OK, '需要 OK')
+    def test_zero_never_repeats_a_stay_without_a_paid_chest(self):
+        from src.tasks import HotelTask as module
+        task = module.HotelTask(executor=MagicMock(), app=None)
+        task.sleep = Mock()
+
+        def run(task, native, lease, journal, receipt):
+            receipt.left = True
+            receipt.won.add((12, 12))
+            receipt.skipped.update(receipt.won)
+            return '已点击退房结算页退出，未操作奖励或重新挑战。'
+        for claim in (False, True):
+            task.config = {**task.default_config, '刷取次数': 0, '自动领取宝箱奖励': claim}
+            with patch.object(module, 'run_hotel', side_effect=run) as play:
+                task.run_flow(None, None, None)
+            play.assert_called_once()
+
     def test_a_chest_the_budget_cannot_pay_ends_the_stay_normally(self):
         why = '共享额度剩余 0，不足 60，未领取住宿激励'
         for text in (f'已点击退房结算页退出，未操作奖励或重新挑战。{why}。', f'已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。{why}。',
@@ -694,7 +811,7 @@ class HotelHandoffTests(unittest.TestCase):
                 shared = reward_budget.ResourceBudget(limit, 0)
                 shared.journal_locked = locked
                 with patch.object(reward_budget, 'shared_resource', return_value=shared):
-                    cost, note = case.claim(*[hotel_sim.offer()]*4)
+                    cost, note = case.claim(*[hotel_sim.offer()]*3)
                 self.assertIs(cost if cost is None else int(cost), want)
                 self.assertTrue(note.endswith('未领取住宿激励'))
                 self.assertFalse(case.pressed)
@@ -727,6 +844,91 @@ class HotelHandoffTests(unittest.TestCase):
                 self.assertIs(failure.known_cause(result).kind, failure.Kind.FINISHED)
                 self.assertEqual('不再开下一轮' in result, rounds < 3)
 
+    @unittest.skipUnless(HAS_OK, '需要 OK')
+    def test_single_fallback_counts_only_when_the_known_balance_cannot_pay_double(self):
+        """共享额度只剩 60～119：精力还够双倍时到宝箱处不会降档，不再多打一轮；精力也不够双倍时再打一轮领单倍。"""
+        from src.tasks import HotelTask as module
+        from src.daily_flow.modules import hotel_special as special
+        for limit, before, fallback, paid in (
+                (180, 240, True, [120]),            # 领完还有 120，额度剩 60
+                (239, 300, True, [120]),
+                (180, 239, True, [120, 60]),        # 领完剩 119，额度剩 60
+                (200, 190, True, [120, 60]),
+                (200, 190, False, [120]),           # 关掉后仍按双倍判断
+                (180, 170, True, [120]),            # 领完剩 50，连单倍也不够
+                (300, 310, True, [120, 120, 60]),   # 额度够双倍时照常开下一轮
+                (100, None, True, [0])):            # 没核实过余额，不当作精力不足
+            with self.subTest(limit=limit, before=before, fallback=fallback):
+                task = module.HotelTask(executor=MagicMock(), app=None)
+                task.config = {**task.default_config, module.CFG_RUN_COUNT: 3, special.CFG_CLAIM_REWARD: True,
+                               special.CFG_REWARD_MULT: special.REWARD_MULT_DOUBLE, special.CFG_SINGLE_FALLBACK: fallback}
+                task.sleep = Mock()
+                task.within = shared = owner(0, energy=limit)
+                budget, left, played = shared.shared_budget.energy, [before], []
+
+                def run(task, native, lease, journal, receipt):
+                    receipt.left = True
+                    receipt.won.add((5, 12))
+                    if left[0] is None:
+                        receipt.skipped.add((5, 12))
+                        played.append(0)
+                        return '四层速刷完成：已按设置处理奖励，已退出。'
+                    cost = 60 if fallback and 60 <= left[0] < 120 else 120
+                    if why := budget.exhausted(cost, left[0]):
+                        played.append(why)
+                        return f'四层速刷完成：{why}，未领取住宿激励，已退出。'
+                    token = str(len(played))
+                    self.assertTrue(budget.begin(token, cost, balance=left[0], authorized=cost))
+                    self.assertTrue(budget.confirm_charge(token, cost, verified=True))
+                    left[0] -= cost
+                    receipt.claimed[(5, 12)] = cost
+                    played.append(cost)
+                    return '四层速刷完成：已按设置处理奖励，已退出。'
+                with patch.object(module, 'run_hotel', run):
+                    result = task.run_flow(None, None, None)
+                self.assertEqual(played, paid)
+                self.assertIs(failure.known_cause(result).kind, failure.Kind.FINISHED)
+
+    @unittest.skipUnless(HAS_OK, '需要 OK')
+    def test_an_unread_chest_keeps_the_later_rounds_and_the_later_tasks(self):
+        """宝箱一直没认清只放弃那一个：后面几轮照常，一键日常接着做下一项。连着两轮都认不清才不再开局。"""
+        from src.tasks import HotelTask as module
+        from src.daily_flow.modules import hotel_reward, hotel_special as special
+        for unread, rounds, told in (((1,), 3, '共 1 个宝箱没认清'), ((1, 3), 3, '共 2 个宝箱没认清'),
+                                     ((1, 2), 2, '连着两轮没认清宝箱'), ((), 3, '')):
+            with self.subTest(unread=unread):
+                task = module.HotelTask(executor=MagicMock(), app=None)
+                task.config = {**task.default_config, module.CFG_RUN_COUNT: 3, special.CFG_CLAIM_REWARD: True}
+                task.sleep, played = Mock(), []
+
+                def flow(task, native, lease, journal, receipt):
+                    played.append(receipt.collect_free)
+                    receipt.left = True
+                    receipt.won.add((5, 12))
+                    if len(played) in unread:
+                        receipt.unread.add((5, 12))
+                        return f'四层速刷完成：{hotel_reward.UNREAD[0]}，已退出。'
+                    receipt.claimed[(5, 12)] = 60
+                    return '四层速刷完成：已按设置处理奖励，已退出。'
+
+                def run():
+                    with patch.object(module, 'run_hotel', flow):
+                        said = task.run_flow(None, None, None)
+                    task.outcome = stop_outcome.hotel_result('希尔伯特旅馆', said, {}, Run())
+                task.run, task.outcome = run, None
+                later = NS(run=Mock(), outcome=failure.Failure(LATER, '', failure.Kind.FINISHED, '做完了'), within=None)
+                later.run.side_effect = lambda: setattr(later, 'outcome', failure.Failure(LATER, '', failure.Kind.FINISHED, '做完了'))
+                report = DailyReport.create().finish('completed')
+                daily = NS(config={}, check_runtime=Mock(), info_set=Mock(), executor=NS(onetime_tasks=[]))
+                with patch.object(extras, 'task_of', side_effect=lambda _, key: later if key == LATER else task), \
+                     patch.object(extras, 'go_home'):
+                    self.assertTrue(extras.run(daily, report, ['希尔伯特旅馆', LATER]))
+                self.assertEqual(len(played), rounds)
+                self.assertEqual(played[-1], rounds == 3)       # 最后一轮照常领免费奖励
+                later.run.assert_called_once()
+                self.assertEqual([found.status for found in report.modules], [ModuleStatus.COMPLETED]*2)
+                self.assertIn(told, task.outcome.reason)
+
 
 @unittest.skipIf(street.hunt is None, '需要 NumPy 与 OpenCV')
 class StreetHandoffTests(street.Records):
@@ -743,10 +945,84 @@ class StreetHandoffTests(street.Records):
         self.assertIs(failure.known_cause(result).kind, failure.Kind.FINISHED)
         self.assertFalse(self.journal.for_module('street').has_pending())
 
+    def test_missed_receipt_checks_the_balance_and_charges_the_full_price(self):
+        for delta in (0, 1, 2, -1):
+            with self.subTest(delta=delta):
+                self.setUp()
+                city = street.Street(street.wolf(street.SPOTS[0]))
+                city.silent = True
+                actual = city.on_claim
+
+                def paid(point):
+                    actual(point)
+                    city.trips += delta
+
+                city.on_claim = paid
+                daily = owner(40)
+                account = daily.shared_budget.idle_trip
+                if delta in (0, 1):
+                    self.hunt(city, daily, claims=1)
+                    self.assertEqual((account.spent, account.remaining), (20, 20))
+                    self.assertIsNone(account.pending)
+                else:
+                    run = Run.begin(self.journal)
+                    result = self.hunt(city, daily, claims=1)
+                    self.assertIn('领奖 0 次，' + MISSED_REWARD, result)
+                    self.assertIs(failure.known_cause(result).kind, failure.Kind.UNCLEAR)
+                    found = stop_outcome.hunt_result('自动刷狼人', result, {street.hunt.DONE: '1 个'}, run)
+                    self.assertIn(MISSED_REWARD, found.headline())
+                    self.assertTrue(found.pending)
+                    self.assertTrue(self.journal.for_module('vine').has_pending())
+                    self.assertEqual(account.available(balance=city.trips, authorized=40), 0)
+                    self.assertTrue(account.pending)
+                    self.assertEqual(account.spent, 0)
+                self.assertEqual(city.log.count('claim'), 1)
+
     def test_ends_once_the_cap_is_spent(self):
         city = street.Street(*[street.wolf(spot) for spot in street.SPOTS[:3]])
         self.assert_normal_end(self.hunt(city, owner(20)), '共享额度剩余 0，不足 10')
         self.assertEqual((city.trips, city.log.count('claim'), city.page), (242, 1, 'world'))
+
+    def test_unknown_dispatch_cannot_withdraw_the_street_charge(self):
+        city = street.Street(street.wolf(street.SPOTS[0]))
+        original = city.click
+        daily = owner(40)
+
+        def broken(name, point, guard):
+            if name == 'street_claim':
+                city.log.append('claim')
+                raise RuntimeError('驱动没有返回按下状态')
+            return original(name, point, guard)
+
+        city.click = broken
+        with self.assertRaisesRegex(RuntimeError, '结果不明'):
+            self.hunt(city, daily)
+        self.assertTrue(self.journal.for_module('street').has_pending())
+        self.assertTrue(daily.shared_budget.idle_trip.pending)
+        self.assertEqual(city.log.count('claim'), 1)
+
+    def test_receipt_and_city_balance_share_one_deadline(self):
+        city = street.Street(street.wolf(street.SPOTS[0]), street.wolf(street.SPOTS[1]))
+        city.silent = True
+        pressed = []
+
+        def late(point):
+            street.Street.on_claim(city, point)
+            pressed.append(city.now)
+            city.trips += 2
+
+        def sleep(seconds):
+            street.Street.sleep(city, seconds)
+            if pressed and city.now > pressed[0] + 10:
+                city.trips = 242
+
+        city.on_claim, city.sleep = late, sleep
+        daily = owner(40)
+        result = self.hunt(city, daily, claims=1)
+        self.assertIn('抓到 2 个，领奖 0 次，' + MISSED_REWARD, result)
+        self.assertEqual(city.log.count('claim'), 1)
+        self.assertTrue(daily.shared_budget.idle_trip.pending)
+        self.assertEqual(daily.shared_budget.idle_trip.spent, 0)
 
     def test_an_offer_above_the_cap_is_declined_once(self):
         city = street.Street(*[street.wolf(spot) for spot in street.SPOTS[:3]])
@@ -797,7 +1073,7 @@ class StreetHandoffTests(street.Records):
         shared = owner(300)
         city = street.Street(street.wolf(street.SPOTS[0]))
         shared.shared_budget.idle_trip.journal_locked = True
-        with self.assertRaisesRegex(RuntimeError, '待核验'):
+        with self.assertRaisesRegex(RuntimeError, '未确认'):
             self.hunt(city, shared)
         self.assertEqual(city.trips, 262)
 

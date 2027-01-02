@@ -11,9 +11,10 @@ from src import task_registry as registry
 
 # OK 登记顺序，含高级设置里的单场战斗。
 MANUAL = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'CoffeeIdleTask',
-          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GatherTask', 'HerdTask', 'WorkshopRouteTask']
-ONETIME = [*MANUAL[:-1], 'GachaTask', 'WorkshopRouteTask']
-ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist']
+          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GatherTask', 'HerdTask', 'WorkshopRouteTask',
+          'ExploreTask']
+ONETIME = [*MANUAL[:-2], 'GachaTask', 'WorkshopRouteTask', 'ExploreTask']
+ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist', 'NearbyAssist']
 TOOLS = ['PreviewTask', 'ScreenReadTask', 'DailyReadTask', 'DailyRoundTask',
          'SignInTask', 'MailReadTask', 'TrainingReadTask', 'DailyInspectionTask', 'EstateTask']
 # 参数、框架单次任务、常驻开关、旧编号从 1 起。空位必须拒绝，不能交给框架按位置启动。

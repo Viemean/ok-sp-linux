@@ -13,7 +13,6 @@ from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow import reconnect, reward_budget
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
-from src.daily_flow.journal_parse import record_kind
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.report import DailyReport
 from src.daily_flow.window_retry import INTERRUPTIONS
@@ -128,6 +127,7 @@ class _FakeGameCase(TestCase):
             self.game.claim_clicks += 1
             if self.game.claim_closes:
                 self.game.state = 'claimed'
+                self.game.remaining -= 1
                 if self.game.energy is not None:
                     self.game.energy -= self.game.cost
         elif action == 'weekly_leave_paused' and state == 'paused':
@@ -195,7 +195,7 @@ class _FakeGameCase(TestCase):
             self.game.state = 'paused'
             return
         self.game.state = {'detail': 'cards', 'cards': 'todo', 'todo': 'world', 'menu': 'world',
-                           'battle': 'battle', 'formation': 'formation'}.get(self.game.state, self.game.state)
+                           'battle': 'battle', 'formation': 'detail'}.get(self.game.state, self.game.state)
 
     def _training_turn(self, direction, guard, *, divisor=1):
         guard()
@@ -393,19 +393,16 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         return [call[1] for call in self.native.calls
                 if call[0] == 'click' and call[1] != 'weekly_training_tab']
 
-    def test_exhausted_ledger_skips_without_frames_or_input(self):
-        self.task.executor.next_frame = Mock()
+    def test_unscoped_exhausted_ledger_cannot_skip_current_account(self):
         self.ledger.record_exhausted(self.game.title, '最高已解锁',
                                      wr.WeeklyView(self.game.title, 0, 3),
                                      now=datetime.now().astimezone())
-        result = self._run()
-        self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
-        self.assertIs(result.returned_home, True)
-        self.assertEqual((result.actions, result.verified_actions), (0, 0))
-        self.assertIn('账本', result.note)
-        self.task.executor.interaction.foreground_input.assert_not_called()
-        self.assertEqual(self.native.calls, [])
-        self.assertFalse(self.task.executor.next_frame.called)
+        with patch.object(runner.combat, 'run_combat', autospec=True, return_value='战斗结束') as battle:
+            result = self._run()
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        battle.assert_called_once()
+        self.assertIn('weekly_enter', self._clicks())
+        self.assertEqual(self.game.claim_clicks, 0)
 
     def test_ledger_problem_fails_closed_before_input(self):
         with open(self.ledger.path, 'w', encoding='utf-8') as handle:
@@ -464,9 +461,9 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.task.executor.next_frame = next_frame
         result = self._run(重案回顾阶段='最高已解锁')
         self.assertTrue(result.returned_home)
-        self.assertEqual(len(reads), 4)
+        self.assertEqual(len(reads), 5)     # 连着两张认出后，按下前还要再看一眼
 
-    def test_zero_remaining_records_and_returns_world(self):
+    def test_zero_remaining_with_unknown_owner_rechecks_and_returns_world(self):
         self.game.remaining = 0
         result = self._run(重案回顾副本=wr.DUNGEONS[1], 重案回顾阶段='最高已解锁')
         self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
@@ -476,15 +473,11 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.assertEqual(self.game.state, 'world')
         self.assertEqual(self._clicks(), ['weekly_category', 'weekly_card'])
         self.assertEqual([c[0] for c in self.native.calls][-3:], ['esc', 'esc', 'esc'])
-        now = datetime.now().astimezone()
-        self.assertTrue(self.ledger.exhausted(wr.DUNGEONS[1], '最高已解锁', now=now))
-        self.assertFalse(self.ledger.exhausted(wr.DUNGEONS[1], '三阶', now=now))
-        self.assertFalse(self.ledger.exhausted(wr.DUNGEONS[0], '最高已解锁', now=now))
-        # 第二轮直接由账本跳过，不再取帧/输入
-        calls_before = list(self.native.calls)
+        self.assertFalse(self.ledger.path.exists())
+        self.native.calls.clear()
         again = self._run()
         self.assertIs(again.status, ModuleStatus.SKIPPED_COOLDOWN)
-        self.assertEqual(self.native.calls, calls_before)
+        self.assertEqual(self._clicks(), ['weekly_category', 'weekly_card'])
 
     def test_positive_remaining_enters_formation_and_battle_then_unconfirmed(self):
         outcome = '战斗画面消失，已停止。共操作 3 次'
@@ -690,21 +683,280 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.game.title = wr.DUNGEONS[0]
         result = self._run(重案回顾副本=wr.DUNGEONS[1])
         self.assertIs(result.status, ModuleStatus.FAILED)
-        self.assertIs(result.returned_home, False)
         self.assertIn('不符', result.note)
         self.assertEqual(self._clicks(), ['weekly_category', 'weekly_card'])
-        self.assertEqual(self.game.state, 'detail')
+        # 还没开战：退回大世界，只放弃周本，不停后面的项目。
+        self.assertIs(result.returned_home, True)
+        self.assertIs(self.module.halt_on_failure, False)
+        self.assertEqual(self.game.state, 'world')
+
+    def test_entry_that_stays_unreadable_gives_up_only_the_weekly(self):
+        words = self._read
+        with patch.object(runner, '_read', side_effect=lambda task, frame, region: (
+                [] if tuple(region) == runner.DETAIL_ENTER else words(task, frame, region))):
+            result = self._run()
+        self.assertIs(result.status, ModuleStatus.FAILED)
+        self.assertIn('进入历练前复核失败', result.note)
+        self.assertEqual(self._clicks(), ['weekly_category', 'weekly_card'])
+        self.assertIs(result.returned_home, True)
+        self.assertIs(self.module.halt_on_failure, False)
+
+    def test_one_frame_that_looks_like_the_world_is_not_home(self):
+        self.game.title = wr.DUNGEONS[0]
+        self.native.send_reward_esc = lambda guard: guard()     # 一直停在详情页
+        original, seen = self.task.executor.next_frame, [0]
+
+        def frame():
+            current = original()
+            if current.state == 'detail':
+                seen[0] += 1
+                if seen[0] % 7 == 0:
+                    current.state = 'world'
+            return current
+
+        self.task.executor.next_frame = frame
+        result = self._run(重案回顾副本=wr.DUNGEONS[1])
+        self.assertIs(result.returned_home, False)
+
+    def test_stage_changed_during_the_last_look_is_not_entered(self):
+        words, enters = self._read, [0]
+
+        def read(task, frame, region):
+            if tuple(region) == runner.DETAIL_ENTER:
+                enters[0] += 1
+                if enters[0] == 1:
+                    self.game.stage = '一阶'        # 玩家这时改选了别的阶段
+                    return []
+            return words(task, frame, region)
+
+        with patch.object(runner, '_read', side_effect=read):
+            result = self._run(重案回顾阶段='三阶')
+        self.assertIs(result.status, ModuleStatus.FAILED)
+        self.assertNotIn('weekly_enter', self._clicks())
+
+    def test_last_look_that_takes_too_long_is_not_used(self):
+        now, values = [0.], iter([False, True, True, True])
+        task = SimpleNamespace(sleep=lambda seconds: now.__setitem__(0, now[0]+seconds))
+
+        def sample(cost):
+            now[0] += cost
+            return next(values)
+
+        with patch.object(runner, 'monotonic', lambda: now[0]):
+            self.assertFalse(runner._still(task, lambda: sample(2.), True))
+            values = iter([False, True, True])
+            self.assertTrue(runner._still(task, lambda: sample(.1), True))
+            values = iter([True]*9)
+            self.assertFalse(runner._still(task, lambda: sample(4.), True))      # 第一眼就对上，但画面已经旧了
+
+    def test_last_look_cannot_join_frames_across_recovery_between_reads(self):
+        for fresh_match in (False, True):
+            with self.subTest(fresh_match=fresh_match):
+                now, epoch, sleeps = [0.], [0], [0]
+                values = iter([False, True, True, fresh_match])
+                samples = []
+
+                def sleep(seconds):
+                    now[0] += seconds
+                    sleeps[0] += 1
+                    if sleeps[0] == 2:
+                        epoch[0] += 1
+
+                def sample():
+                    value = next(values, False)
+                    samples.append((epoch[0], value))
+                    return value
+
+                with patch.object(runner, 'monotonic', lambda: now[0]), \
+                        patch.object(runner, 'recoveries', lambda: epoch[0]):
+                    self.assertIs(runner._still(SimpleNamespace(sleep=sleep), sample, True), fresh_match)
+                if fresh_match:
+                    self.assertEqual(samples, [(0, False), (0, True), (1, True), (1, True)])
+
+    def _record_esc(self, lost):
+        """Esc 按下的时刻和当时的页面；lost(第几次, 页面) 为真时这一下被游戏吞掉。"""
+        escape, pressed = self.native.send_reward_esc, []
+
+        def press(guard):
+            pressed.append((self.clock[0], self.game.state))
+            self.game.lost_escapes = int(bool(lost(len(pressed), self.game.state)))
+            escape(guard)
+
+        self.native.send_reward_esc = press
+        return pressed
+
+    def test_swallowed_esc_before_the_fight_is_pressed_again(self):
+        """退回大世界时 Esc 被吞：过 2 秒多还连着停在原来那页才补按，退回去后只放弃周本。"""
+        pages = ['detail', 'cards', 'todo']
+        for name, title, lost, expected in (
+                ('第一下没按上', 0, lambda n, page: n == 1, ['detail']+pages),
+                ('同一页三下没按上', 0, lambda n, page: n <= 3, ['detail']*3+pages),
+                ('每页第一下都没按上', 0, lambda n, page: n % 2, [page for page in pages for _ in range(2)]),
+                ('次数为 0', 1, lambda n, page: n == 2, ['detail', 'cards', 'cards', 'todo'])):
+            with self.subTest(name):
+                self.setUp()
+                self.game.title, self.game.remaining = wr.DUNGEONS[title], 0 if title else 2
+                pressed = self._record_esc(lost)
+                result = self._run(重案回顾副本=wr.DUNGEONS[1])
+                self.assertIs(result.returned_home, True)
+                self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN if title else ModuleStatus.FAILED)
+                self.assertIs(self.module.halt_on_failure, bool(title))
+                self.assertEqual((self.game.state, [page for _, page in pressed]), ('world', expected))
+                self.assertTrue(all(after-before >= 2 for (before, page), (after, same) in zip(pressed, pressed[1:])
+                                    if page == same))
+
+    def test_esc_is_held_back_when_the_page_changes_just_before_the_press(self):
+        """补按前一刻页面才切走或断过线：这一下不发，重新看清了再按。迟到的 Esc 不会多退一页，也不会在大世界打开菜单。"""
+        def late(page):
+            self.game.state = page
+
+        for name, before, expected in (
+                ('迟到的 Esc 刚退了一页', lambda: late('cards'), ['detail', 'cards', 'todo']),
+                ('已经回到大世界', lambda: late('world'), ['detail']),
+                ('取这一张时断过线', lambda: setattr(self, 'drop', True), ['detail', 'detail', 'cards', 'todo'])):
+            with self.subTest(name):
+                self.setUp()
+                self.drop = False
+                self.game.title, self.game.lost_escapes = wr.DUNGEONS[0], 1
+                escape, original = self.native.send_reward_esc, self.task.executor.next_frame
+                tries, sent = [], []
+
+                def frame(original=original):
+                    if self.drop:
+                        self.drop = False
+                        reconnect.recovered()
+                    return original()
+
+                def press(guard, escape=escape, before=before):
+                    tries.append(1)
+                    if len(tries) == 2:
+                        before()
+                    page = self.game.state
+                    escape(guard)
+                    sent.append(page)
+                self.task.executor.next_frame, self.native.send_reward_esc = frame, press
+                result = self._run(重案回顾副本=wr.DUNGEONS[1])
+                self.assertEqual((sent, self.game.state), (expected, 'world'))
+                self.assertIs(result.returned_home, True)
+
+    def test_swallowed_esc_on_the_menu_is_pressed_again(self):
+        """上一项刚退回主菜单就轮到周本，第一下 Esc 常常没按上。"""
+        for simple in (True, False):
+            with self.subTest(simple=simple):
+                self.setUp()
+                self.game.state, self.game.remaining = ('menu' if simple else 'world'), 0
+                self.task._daily_simple_confirmed = simple
+
+                def prepare(*_):
+                    self.game.state, self.task._daily_simple_confirmed = 'menu', True
+                self.task.prepare_daily = prepare
+                pressed = self._record_esc(lambda n, page: n == 1)
+                with patch.object(runner.battle_mode, 'available', return_value=True):
+                    result = self._run()
+                self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
+                self.assertIs(result.returned_home, True)
+                self.assertEqual([page for _, page in pressed], ['menu', 'menu', 'detail', 'cards', 'todo'])
+
+    def test_esc_is_not_pressed_again_without_two_clear_looks_at_the_same_page(self):
+        """认不出、换成别的窗口或刚断过线时只看不按；一直没反应最多补 3 次；按下 F10 立即停。"""
+        original = self.task.executor.next_frame
+
+        def unstable(frames):
+            """Esc 以后，认得出的详情页从来没有连着两张。"""
+            frames[0] += 1
+            frame = original()
+            if frames[0] % 2:
+                frame.state = 'dark'
+            return frame
+
+        def offline(frames):
+            reconnect.recovered()
+            return original()
+
+        def taken_over(frames):
+            frames[0] += 1
+            if frames[0] == 10:
+                raise RuntimeError('手动接管：按下 F10')
+            return original()
+
+        def other(frames):
+            self.game.state = 'leaving'
+            return original()
+
+        for name, look, presses in (('时认时不认', unstable, 1), ('每张之间都断过线', offline, 1),
+                                    ('弹出退出确认', other, 1), ('按下 F10', taken_over, 1),
+                                    ('一直没反应', lambda frames: original(), 4)):
+            with self.subTest(name):
+                self.setUp()
+                original, frames = self.task.executor.next_frame, [0]
+                self.game.title = wr.DUNGEONS[0]
+                pressed = self._record_esc(lambda n, page: True)
+                self.task.executor.next_frame = lambda: look(frames) if pressed else original()
+                result = self._run(重案回顾副本=wr.DUNGEONS[1])
+                self.assertEqual(len(pressed), presses)
+                self.assertIs(result.returned_home, False)
+                self.assertIs(self.module.halt_on_failure, look is taken_over)
+                self.assertLess(self.clock[0], 40)
 
     def test_missing_todo_after_f2_times_out_without_further_input(self):
         self.game.f2_works = False
         result = self._run()
         self.assertIs(result.status, ModuleStatus.FAILED)
-        self.assertIs(result.returned_home, False)
+        self.assertIs(result.returned_home, True)       # 一直在大世界，不用按 Esc
+        self.assertIs(self.module.halt_on_failure, False)
         self.assertIn('F2', result.note)
-        self.assertEqual(self.native.calls, [('key', 'f2'),
-                                              ('click', 'weekly_training_tab',
-                                               runner.TODO_TAB_POINT)])
+        self.assertEqual(self.native.calls, [('key', 'f2')])
         self.assertEqual(self.game.state, 'world')
+
+    def test_f2_switches_from_roam_tab_only_after_confirming_unique_training_tab(self):
+        """A2：F2 打开待办事项默认落在其他页签时，先确认待办页和唯一「历练」页签再点击切页。"""
+        self.game.remaining = 0
+        self.game.f2_works = False
+        orig_send = self._send_key
+        orig_click = self._click
+
+        def send_to_roam(key, down_time=None):
+            orig_send(key, down_time=down_time)
+            if key == 'f2' and self.game.state == 'world':
+                self.game.state = 'todo_roam'
+
+        def click_with_tab(action, point, guard):
+            orig_click(action, point, guard)
+            if action == 'weekly_training_tab' and self.game.state == 'todo_roam':
+                self.game.state = 'todo'
+
+        self.native.send_key = send_to_roam
+        self.native.click_client = click_with_tab
+        with patch.object(runner, '_todo_training_tab',
+                          side_effect=lambda _t, frame: (668, 236) if frame.state == 'todo_roam' else None):
+            result = self._run()
+        self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
+        self.assertIn(('click', 'weekly_training_tab', (668, 236)), self.native.calls)
+
+    def test_slow_f2_loading_waits_without_blind_click(self):
+        """A2：F2 加载超过 0.45 秒时不盲点固定坐标，等页面就绪后正常进入。"""
+        self.game.remaining = 0
+        self.game.f2_works = False
+        f2_at = [None]
+        orig_send = self._send_key
+        orig_frame = self._frame
+
+        def delayed_send(key, down_time=None):
+            orig_send(key, down_time=down_time)
+            if key == 'f2':
+                f2_at[0] = self.clock[0]
+
+        def delayed_frame():
+            if f2_at[0] is not None and self.game.state == 'world' and self.clock[0] - f2_at[0] >= 0.7:
+                self.game.state = 'todo'
+                f2_at[0] = None
+            return orig_frame()
+
+        self.native.send_key = delayed_send
+        self.task.next_frame = delayed_frame
+        result = self._run()
+        self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
+        self.assertNotIn('weekly_training_tab', [c[1] for c in self.native.calls if c[0] == 'click'])
 
     def test_menu_start_escapes_to_world_then_runs(self):
         self.game.state = 'menu'
@@ -724,6 +976,128 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.assertIs(result.returned_home, True)
         self.assertEqual(self.native.calls, [])
         self.assertEqual(self.game.state, 'world')
+
+    def test_single_unlocked_card_enters_eternal_dungeon(self):
+        """只解锁首张周本「永恒与瞬息」时（卡片区含前往/60 或左侧含重案回顾）可正常进入。"""
+        cases = (
+            ('card_cue_go', (wr.DUNGEONS[0], '前往'), ()),
+            ('card_cue_cost', (wr.DUNGEONS[0], '消耗60'), ()),
+            ('sidebar_only', (wr.DUNGEONS[0],), ('重案回顾',)),
+        )
+        base_read = self._read
+        for label, card_words, category_words in cases:
+            with self.subTest(case=label):
+                self.game.state = 'world'
+                self.game.title = wr.DUNGEONS[0]
+                self.game.remaining = 0
+                self.native.calls.clear()
+
+                def custom_read(task, frame, region, cw=card_words, cat=category_words):
+                    if frame.state == 'cards' and tuple(region) == runner.CARDS_REGION:
+                        return self._words(*cw)
+                    if frame.state == 'cards' and tuple(region) == runner.CATEGORY_REGION:
+                        return self._words(*cat)
+                    return base_read(task, frame, region)
+
+                with patch.object(runner, '_read', side_effect=custom_read):
+                    result = self._run(重案回顾副本=wr.DUNGEONS[0], 重案回顾阶段='最高已解锁')
+                self.assertIs(result.status, ModuleStatus.SKIPPED_COOLDOWN)
+                self.assertIs(result.returned_home, True)
+                self.assertEqual(self._clicks(), ['weekly_category', 'weekly_card'])
+                card_click = next(c for c in self.native.calls
+                                  if c[0] == 'click' and c[1] == 'weekly_card')
+                self.assertEqual(card_click[2], runner.CARD_POINTS[wr.DUNGEONS[0]])
+                self.assertEqual(self.game.state, 'world')
+
+    def test_single_unlocked_card_refuses_locked_second_dungeon_without_clicking_card(self):
+        """只解锁「永恒与瞬息」但目标为「告别与焚毁」时，拒点卡片并退回大世界。"""
+        base_read = self._read
+
+        def custom_read(task, frame, region):
+            if frame.state == 'cards' and tuple(region) == runner.CARDS_REGION:
+                return self._words(wr.DUNGEONS[0], '前往', '60')
+            if frame.state == 'cards' and tuple(region) == runner.CATEGORY_REGION:
+                return self._words('重案回顾')
+            return base_read(task, frame, region)
+
+        with patch.object(runner, '_read', side_effect=custom_read):
+            result = self._run(重案回顾副本=wr.DUNGEONS[1], 重案回顾阶段='最高已解锁')
+        self.assertIs(result.status, ModuleStatus.FAILED)
+        self.assertIs(result.returned_home, True)
+        self.assertIs(self.module.halt_on_failure, False)
+        self.assertNotIn('weekly_card', self._clicks())
+        self.assertEqual(self._clicks(), ['weekly_category'])
+        self.assertIn(wr.DUNGEONS[1], result.note)
+        self.assertIn('尚未解锁', result.note)
+        self.assertEqual(self.game.state, 'world')
+
+    def test_other_training_pages_and_detail_or_stray_text_are_not_misclassified_as_cards(self):
+        """培养目标/其他历练页、详情页漏读次数、或孤立文本都绝不误认成重案回顾 CARDS。"""
+        frame = SimpleNamespace(shape=(1080, 1920, 3), state='custom', percent=None)
+        cases = (
+            # 培养目标页：即使列出「永恒与瞬息」+「前往」且左侧有「重案回顾」，也必须是 TODO 而非 CARDS
+            ('target_page_with_eternal',
+             {runner.CARDS_REGION: ('培养还需获取资源', wr.DUNGEONS[0], '前往', '60'),
+              runner.CATEGORY_REGION: ('重案回顾',)},
+             runner.TODO),
+            # 日常筹备/潜质探索/行装整顿/手法积累等其他历练页
+            ('daily_prep_page',
+             {runner.CARDS_REGION: ('日常筹备', '实战锻炼', '前往', '30'),
+              runner.CATEGORY_REGION: ('重案回顾',)},
+             runner.TODO),
+            ('potential_explore_page',
+             {runner.CARDS_REGION: ('潜质探索', '前往', '40'),
+              runner.CATEGORY_REGION: ('重案回顾',)},
+             runner.TODO),
+            # 详情页万一漏读次数，但右下有「进入历练」：绝不误认成 CARDS
+            ('detail_without_count',
+             {runner.CARDS_REGION: (wr.DUNGEONS[0], '60'),
+              runner.DETAIL_ENTER: ('进入历练',)},
+             runner.UNKNOWN),
+            # 未知页出现孤立的「永恒与瞬息」（无前往/60、无左侧重案回顾）
+            ('stray_eternal_text',
+             {runner.CARDS_REGION: (wr.DUNGEONS[0],)},
+             runner.UNKNOWN),
+        )
+        for label, regions, expected_state in cases:
+            with self.subTest(case=label):
+                def custom_read(task, f, region, mapping=regions):
+                    return self._words(*mapping.get(tuple(region), ()))
+
+                with patch.object(runner, '_read', side_effect=custom_read), \
+                        patch.object(wr, '_read', side_effect=custom_read):
+                    state, view = runner._classify(self.task, frame)
+                self.assertEqual(state, expected_state)
+                self.assertIsNone(view)
+
+    def test_normal_entry_card_guard_rechecks_target_after_reconnect(self):
+        """正常入口双帧确认目标卡后，若点前发生重连且目标卡消失，绝不跨重连用旧证据盲点。"""
+        base_read = self._read
+        base_click = self._click
+        epoch = [0]
+        lost_second = [False]
+
+        def custom_read(task, frame, region):
+            if frame.state == 'cards' and lost_second[0]:
+                if tuple(region) == runner.CARDS_REGION:
+                    return self._words(wr.DUNGEONS[0], '前往', '60')
+                if tuple(region) == runner.CATEGORY_REGION:
+                    return self._words('重案回顾')
+            return base_read(task, frame, region)
+
+        def click_with_reconnect(action, point, guard):
+            if action == 'weekly_card':
+                epoch[0] += 1
+                lost_second[0] = True
+            return base_click(action, point, guard)
+
+        self.native.click_client = click_with_reconnect
+        with patch.object(runner, '_read', side_effect=custom_read), \
+                patch.object(runner, 'recoveries', side_effect=lambda: epoch[0]):
+            result = self._run(重案回顾副本=wr.DUNGEONS[1], 重案回顾阶段='最高已解锁')
+        self.assertIs(result.status, ModuleStatus.FAILED)
+        self.assertNotIn('weekly_card', self._clicks())
+        self.assertIn('未重新确认目标副本卡片', result.note)
 
 
 @skipIf(tr is None, '需要 NumPy')
@@ -746,6 +1120,231 @@ class WeeklyOrchestratorTests(_FakeGameCase):
         self.assertIs(report.modules[1].status, ModuleStatus.PENDING)
         self.assertNotEqual(report.overall_status, 'completed')
         self.assertTrue(any('停止后续' in note for note in report.notes))
+
+    def _daily(self, **fields):
+        follower = self._follower()
+        vars(self.game).update(fields)
+        report = DailyOrchestrator(self.task, [self.module, follower], self.gateway).run()
+        return report, follower
+
+    def test_swallowed_first_esc_does_not_stop_the_daily(self):
+        """第一下 Esc 被吞：周本照样收尾回到大世界，后面的任务接着跑，不用另外恢复。"""
+        for name, fields, status in (('次数为 0', dict(remaining=0), ModuleStatus.SKIPPED_COOLDOWN),
+                                     ('从主菜单开始', dict(remaining=0, state='menu'), ModuleStatus.SKIPPED_COOLDOWN),
+                                     ('精力不够', dict(entry_notice='poor'), ModuleStatus.SKIPPED_NO_WORK),
+                                     ('副本不符', dict(title=wr.DUNGEONS[0]), ModuleStatus.FAILED)):
+            with self.subTest(name):
+                self.setUp()
+                self.task.config['重案回顾副本'] = wr.DUNGEONS[1]
+                report, follower = self._daily(lost_escapes=1, **fields)
+                self.assertIs(report.modules[0].status, status)
+                self.assertIs(report.modules[0].returned_home, True)
+                self.assertEqual(self.game.state, 'world')
+                follower.run.assert_called_once()
+                self.assertFalse(report.round_stopped)
+                self.task.recover_daily.assert_not_called()
+
+    def _lose_focus_at(self, page, times=1):
+        """走到 page 后切走窗口，等恢复时切回。返回每次切走前已经发出的操作数。"""
+        from src.daily_flow.window_retry import blocked
+        self.addCleanup(INTERRUPTIONS.clear)
+        lost, away = [], [False]
+
+        def check():
+            if away[0] or (self.game.state == page and len(lost) < times):
+                if not away[0]:
+                    away[0] = True
+                    lost.append(len(self.native.calls))
+                raise blocked('所选窗口不在前台，已停止输入。')
+
+        def back(*_args, **_kwargs):
+            self.assertTrue(away[0])
+            away[0] = False
+            return True
+        self.native.check = check
+        self.task.wait_window_ready = Mock(side_effect=back)
+        return lost
+
+    def test_focus_loss_before_the_fight_walks_there_again(self):
+        """去开战的路上切走窗口：切回来后从停着的那页退回大世界，再走一遍，只开打一次。"""
+        for page, escapes in (('todo', 1), ('cards', 2), ('detail', 3), ('formation', 4)):
+            with self.subTest(page):
+                self.setUp()
+                lost = self._lose_focus_at(page)
+                with patch.object(runner.combat, 'run_combat', return_value='战斗画面消失') as fight:
+                    report, _follower = self._daily()
+                self.task.wait_window_ready.assert_called_once()
+                fight.assert_called_once()
+                resumed = self.native.calls[lost[0]:]
+                self.assertEqual(resumed[:escapes+1], [('esc',)]*escapes + [('key', 'f2')])
+                self.assertEqual([call[1] for call in self.native.calls if call[0] == 'click'].count('weekly_start_battle'), 1)
+                self.assertEqual(report.modules[0].actions, 1)
+
+    def test_focus_loss_while_checking_simple_mode_goes_on_from_the_settings_page(self):
+        """检查简化模式时切走，会停在周本认不出的设置页：切回来后接着检查，再去周本。"""
+        from src.daily_flow.window_retry import blocked
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.task._daily_simple_confirmed = False
+        self.task.wait_window_ready = Mock(return_value=True)
+        pages, asked = [], []
+
+        def prepare(*_):
+            pages.append(self.game.state)
+            asked.append(self.clock[0])
+            if len(pages) == 1:
+                self.game.state = 'settings'
+                raise blocked('所选窗口不在前台，已停止输入。')
+            self.game.state, self.task._daily_simple_confirmed = 'menu', True
+        self.task.prepare_daily = prepare
+        with patch.object(runner.battle_mode, 'available', return_value=True), \
+                patch.object(runner.combat, 'run_combat', return_value='战斗画面消失') as fight:
+            self._daily()
+        self.assertEqual(pages, ['world', 'settings'])
+        self.assertEqual(asked[0], asked[1])    # 切回来就接着检查，不先等着认大世界
+        fight.assert_called_once()
+
+    def test_pages_the_player_opened_are_left_alone(self):
+        """首次启动，或恢复后停在本轮没打开过的页面（可能是玩家打开的其他玩法编队页）：什么也不按。"""
+        for page in ('todo', 'cards', 'detail', 'formation', 'settings'):
+            for simple in (True, False):
+                with self.subTest(page=page, simple=simple):
+                    self.setUp()
+                    self.task._daily_simple_confirmed = simple
+                    self.task.prepare_daily = Mock()
+                    with patch.object(runner.battle_mode, 'available', return_value=True):
+                        report, _follower = self._daily(state=page)
+                    self.assertIn('未确认起点', report.modules[0].note)
+                    self.assertEqual((self.native.calls, self.game.state), ([], page))
+                    self.task.prepare_daily.assert_not_called()
+        self.setUp()
+        lost = self._lose_focus_at('cards')
+        back = self.task.wait_window_ready.side_effect
+
+        def back_elsewhere(*args):
+            self.game.state = 'formation'
+            return back(*args)
+        self.task.wait_window_ready.side_effect = back_elsewhere
+        report, _follower = self._daily()
+        self.assertIn('未确认起点', report.modules[0].note)
+        self.assertEqual((len(self.native.calls), self.game.state), (lost[0], 'formation'))
+
+    def test_focus_loss_before_the_fight_never_says_it_may_have_paid(self):
+        """一直没切回来，或反复切走：停下整轮，写明没开打，不说可能已经扣了。"""
+        for name, times, back in (('没切回来', 1, False), ('反复切走', 9, True)):
+            with self.subTest(name):
+                self.setUp()
+                self._lose_focus_at('detail', times)
+                if not back:
+                    self.task.wait_window_ready = Mock(return_value=False)
+                with patch.object(runner.combat, 'run_combat') as fight:
+                    report, follower = self._daily()
+                fight.assert_not_called()
+                follower.run.assert_not_called()
+                self.task.recover_daily.assert_not_called()
+                weekly = report.modules[0]
+                self.assertIs(weekly.status, ModuleStatus.FAILED)
+                self.assertIn('没有消耗精力和次数', weekly.note)
+                self.assertFalse(report.pending)
+
+    def test_focus_loss_around_the_start_click(self):
+        """按下「开始战斗」之前切走照样重走一遍；可能已经按下就停，不重进。"""
+        from src.daily_flow.window_retry import blocked
+        self.addCleanup(INTERRUPTIONS.clear)
+        for pressed in (False, True):
+            with self.subTest(pressed=pressed):
+                self.setUp()
+                self.task.wait_window_ready = Mock(return_value=True)
+                click, starts = self.native.click_client, []
+
+                def start(action, point, guard, click=click, starts=starts, pressed=pressed):
+                    if action != 'weekly_start_battle' or starts:
+                        return click(action, point, guard)
+                    starts.append(action)
+                    if pressed:
+                        guard()
+                        raise blocked('目标被遮挡，停止点击。')
+                    with patch.object(self.native, 'check', side_effect=blocked('窗口失焦')):
+                        guard()
+                self.native.click_client = start
+                with patch.object(runner.combat, 'run_combat', return_value='战斗画面消失') as fight:
+                    report, _follower = self._daily()
+                self.assertEqual((fight.call_count, self.task.wait_window_ready.call_count),
+                                 (0, 0) if pressed else (1, 1))
+                self.assertEqual(report.pending, pressed)
+
+    def test_swallowed_cancel_is_clicked_again_only_on_the_same_notice(self):
+        """「精力不足」上的「取消」没点上：提示还在才再点，最多补 3 次；换成别的窗口就不点。"""
+        for lost, clicks, home in ((1, 2, True), (3, 4, True), (99, 4, False), ('leaving', 1, False)):
+            with self.subTest(lost=lost):
+                self.setUp()
+                click, sent = self.native.click_client, []
+
+                def press(action, point, guard, lost=lost):
+                    if action != 'weekly_entry_cancel':
+                        return click(action, point, guard)
+                    guard()
+                    sent.append(self.clock[0])
+                    if lost == 'leaving':
+                        self.game.state = lost
+                    elif len(sent) > lost:
+                        click(action, point, guard)
+
+                self.native.click_client = press
+                report, follower = self._daily(entry_notice='poor')
+                self.assertEqual(len(sent), clicks)
+                self.assertTrue(all(after-before >= 2 for before, after in zip(sent, sent[1:])))
+                self.assertIs(self.task.recover_daily.called, not home)
+                follower.run.assert_called_once()
+
+    def test_cancel_is_held_back_when_the_notice_changes_just_before_the_click(self):
+        """第一下「取消」没点上，补点前一刻提示才关掉或换成别的窗口：这一下不点。"""
+        for page, home in (('detail', True), ('leaving', False)):
+            with self.subTest(page=page):
+                self.setUp()
+                click, tries, sent = self.native.click_client, [], []
+
+                def press(action, point, guard, click=click, page=page):
+                    if action != 'weekly_entry_cancel':
+                        return click(action, point, guard)
+                    tries.append(1)
+                    if len(tries) == 2:
+                        self.game.state = page
+                    guard()
+                    sent.append(self.game.state)
+                self.native.click_client = press
+                report, follower = self._daily(entry_notice='poor')
+                self.assertEqual((len(tries), sent), (2, ['poor']))
+                self.assertIs(self.task.recover_daily.called, not home)
+                follower.run.assert_called_once()
+
+    def test_stuck_weekly_hands_over_to_the_return_flow(self):
+        """补按几次还是退不出来：只放弃周本，交给现有的退回大世界流程；它也回不去才停。"""
+        for name, fields in (('次数为 0', dict(remaining=0)), ('主菜单', dict(state='menu')),
+                             ('精力不够', dict(entry_notice='poor')), ('副本不符', dict(title=wr.DUNGEONS[0]))):
+            for home in ('home', None):
+                with self.subTest(name, home=home):
+                    self.setUp()
+                    self.task.config['重案回顾副本'] = wr.DUNGEONS[1]
+                    self.task.recover_daily.return_value = home
+                    report, follower = self._daily(lost_escapes=99, **fields)
+                    self.task.recover_daily.assert_called_once()
+                    self.assertTrue(callable(self.task.recover_daily.call_args.kwargs.get('can_return')))
+                    self.assertEqual(follower.run.call_count, int(home == 'home'))
+
+    def test_takeover_or_focus_loss_while_leaving_still_stops_the_daily(self):
+        from src.daily_flow.window_retry import blocked, hard_stop
+        self.addCleanup(INTERRUPTIONS.clear)
+        for stop in (hard_stop, blocked):
+            with self.subTest(stop=stop.__name__):
+                self.setUp()
+                self.task.wait_window_ready = Mock(return_value=False)
+
+                def lost(guard):
+                    raise stop('窗口失焦' if stop is blocked else '手动接管：按下 F10')
+                self.native.send_reward_esc = lost
+                report, follower = self._daily(remaining=0)
+                follower.run.assert_not_called()
+                self.task.recover_daily.assert_not_called()
 
     def test_halt_module_failed_with_home_still_stops_followers(self):
         def make(halt):
@@ -859,14 +1458,14 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual([c for c in self.native.calls if c == ('esc',)], [('esc',)])
         self.assertFalse(self.gateway.journal.has_pending())
 
-    def test_claim_return_detail_esc_that_does_not_return_world_keeps_pending(self):
+    def test_esc_failure_after_two_balance_readings_preserves_verified_reward(self):
         result = self._run_claim(claim_return_esc_works=False)
-        self.assertIs(result.status, ModuleStatus.UNCERTAIN)
-        self.assertIs(result.returned_home, False)
-        self.assertEqual(self.game.result_clicks, 1)
+        self.assertIs(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertFalse(result.returned_home)
+        self.assertEqual((self.game.result_clicks, self.game.claim_clicks, result.verified_actions), (1, 1, 1))
         self.assertEqual([c for c in self.native.calls if c == ('esc',)], [('esc',)]*runner.CLAIM_ESC_TRIES)
-        self.assertTrue(self.gateway.journal.has_pending())
-        self.assertIn('未确认回到大世界', result.note)
+        self.assertFalse(self.gateway.journal.has_pending())
+        self.assertIn('没能退回大世界', result.note)
 
     def test_loading_after_the_claim_is_waited_out_before_esc(self):
         """领完要先读盘才到选难度的页面。读多久都等，读完再按一次 Esc，核对精力，这一笔算领到。"""
@@ -952,6 +1551,65 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.state, 'panel')
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_any_single_unread_frame_changes_nothing(self):
+        """从进本到领完奖，逐张抹掉一张画面：点的东西和结果都不变。领完直接回大世界时也一样。"""
+        def run(skip, **fields):
+            self.setUp()
+            taken, original = [0], self.task.executor.next_frame
+
+            def frame():
+                current = original()
+                if self.game.result_clicks and current.state == 'detail':
+                    current.state = 'claim_return_detail'
+                if taken[0] == skip:
+                    current = SimpleNamespace(shape=current.shape, state='blank', percent=None, mean=lambda: 100.)
+                taken[0] += 1
+                return current
+
+            self.task.executor.next_frame = frame
+            result = self._run_claim(**fields)
+            return result, [call for call in self.native.calls if call[0] != 'activity'], taken[0]
+
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=False):
+            for fields in ({}, {'result_returns_detail': False}):
+                whole, calls, frames = run(-1, **fields)
+                self.assertIs(whole.status, ModuleStatus.COMPLETED, whole.note)
+                for skip in range(frames):
+                    with self.subTest(skip=skip, **fields):
+                        result, now, _ = run(skip, **fields)
+                        self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+                        self.assertEqual(now, calls)
+
+    def test_panel_energy_that_appears_late_is_waited_for(self):
+        reads, words = [0], self._read
+
+        def read(task, frame, region):
+            if frame.state == 'panel' and tuple(region) == runner.PANEL_ENERGY_REGION:
+                reads[0] += 1
+                if reads[0] <= 4:
+                    return []
+            return words(task, frame, region)
+
+        with patch.object(runner, '_read', side_effect=read):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+        self.assertEqual(self.game.claim_clicks, 1)
+
+    def test_panel_that_keeps_changing_is_never_confirmed(self):
+        reads, words = [0], self._read
+
+        def read(task, frame, region):
+            if frame.state == 'panel' and tuple(region) == runner.PANEL_ENERGY_REGION:
+                reads[0] += 1
+                return [SimpleNamespace(text=f'{100+reads[0] % 2}/240', x=.93, y=.055)]
+            return words(task, frame, region)
+
+        with patch.object(runner, '_read', side_effect=read):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('复核面板不一致', result.note)
+        self.assertEqual(self.game.claim_clicks, 0)
 
     def test_unreadable_energy_stops_without_confirm(self):
         result = self._run_claim(energy=None)
@@ -1070,8 +1728,8 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertTrue(self._activities('f'))
         self.assertEqual(self.game.claim_clicks, 1)
 
-    def test_eternal_misses_one_circle_stops_without_look_up_walk_or_f(self):
-        """小场景一圈仍看不见就停手；新副本不抬视角、不找屋顶、不前进不按F。"""
+    def test_eternal_misses_two_circles_stops_without_look_up_walk_or_f(self):
+        """小场景两圈仍看不见就停手；新副本不抬视角、不找屋顶、不前进不按F。"""
         self.game.title = wr.DUNGEONS[0]
         self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
         roof = Mock(side_effect=AssertionError('roof lookup used for eternal'))
@@ -1080,10 +1738,12 @@ class WeeklyClaimTests(_FakeGameCase):
             result = self._run_claim(glow=None, roof=None)
         self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
         self.assertIn('《永恒与瞬息》', result.note)
-        self.assertIn('旋转一圈', result.note)
+        self.assertIn('旋转两圈', result.note)
         self.assertEqual([c for c in self.native.calls if c == ('continuous_scan',
                                                                 runner.CLAIM_SCAN_UNITS)],
                          [('continuous_scan', runner.CLAIM_SCAN_UNITS)])
+        slow = [c[1] for c in self.native.calls if c[0] == 'smooth_turn']      # 第二圈一段一段慢转，合计正好一圈
+        self.assertEqual((set(slow), sum(slow)), ({runner.CLAIM_SLOW_SCAN_UNITS}, runner.CLAIM_SCAN_UNITS))
         self.assertFalse([c for c in self.native.calls if c[0] == 'look_up'])
         self.assertFalse(self._activities('w'))
         self.assertFalse(self._activities('f'))
@@ -1293,7 +1953,9 @@ class WeeklyClaimTests(_FakeGameCase):
     def test_prompt_beside_the_glow_is_pressed_without_aiming(self):
         """跑到光点旁边，提示已经出来，光点却偏在一边：松开方向键原地按，不去对准。"""
         keys, tap = self.native.activity_keys, self.native.activity_tap_during_hold
-        works = lambda: setattr(self.game, 'f_works', not self.game.walking)
+
+        def works():
+            self.game.f_works = not self.game.walking
 
         def standing(names, seconds, guard, release_when=None):
             works()
@@ -1303,8 +1965,13 @@ class WeeklyClaimTests(_FakeGameCase):
             works()                     # 跑着时按的 F 不管用
             tap(key, guard, **options)
         self.native.activity_keys, self.native.activity_tap_during_hold = standing, running
-        beside = lambda frame: (1260, 248) if self.game.prompt else (960, 300)
-        state = lambda frame: 'reward_panel' if frame.state == 'panel' else 'other'
+
+        def beside(frame):
+            return (1260, 248) if self.game.prompt else (960, 300)
+
+        def state(frame):
+            return 'reward_panel' if frame.state == 'panel' else 'other'
+
         with patch.object(runner, '_current_glow', side_effect=beside), \
                 patch.object(runner, '_claim_visual_state', side_effect=state):
             result = self._run_claim(prompt_shown=True, prompt_at=2.)
@@ -1322,8 +1989,13 @@ class WeeklyClaimTests(_FakeGameCase):
             self.game.f_works = True
             return turned(guard, units)
         self.native.weekly_scan_turn = face
-        beside = lambda frame: (1260, 248) if self.game.prompt and not self.game.f_works else (960, 300)
-        state = lambda frame: 'reward_panel' if frame.state == 'panel' else 'other'
+
+        def beside(frame):
+            return (1260, 248) if self.game.prompt and not self.game.f_works else (960, 300)
+
+        def state(frame):
+            return 'reward_panel' if frame.state == 'panel' else 'other'
+
         with patch.object(runner, '_current_glow', side_effect=beside), \
                 patch.object(runner, '_claim_visual_state', side_effect=state):
             result = self._run_claim(prompt_shown=True, prompt_at=1., f_works=False)
@@ -1371,6 +2043,103 @@ class WeeklyClaimTests(_FakeGameCase):
                     self.assertIs(result.status, ModuleStatus.COMPLETED)
                     self.assertLessEqual(turns, (runner.CLAIM_SCAN_STEPS+2)*(3 if rate < .001 else 1))
                     self.assertFalse([c for c in self.native.calls if c[0] in ('smooth_turn', 'continuous_scan', 'look_up')])
+
+    def eternal_world(self, bearing, form, measured=True):
+        """光点在 bearing 度方向，连着在画面里待满 form 秒才聚成能认的光团，转出画面就重新算。返回结果和转过几次。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        turns, yaw, since = [], [0.], [None]
+
+        def place():
+            off = (bearing-yaw[0]+180) % 360-180
+            if abs(off) >= 44:
+                since[0] = None
+            elif since[0] is None:
+                since[0] = self.clock[0]
+            return off
+
+        rate = .0062 if measured else 360/runner.CLAIM_SCAN_UNITS
+
+        def view(units, guard):
+            guard()
+            place()
+            turns.append(units)
+            yaw[0] += units*rate
+            place()
+
+        def circle(guard, observe, *, max_units, progress):
+            """没量出转角时的第一圈：10 秒连着转完，边转边看。"""
+            for _ in range(100):
+                guard()
+                yaw[0] += max_units*rate/100
+                self.clock[0] += .1
+                if (found := observe()) is not None:
+                    return found
+
+        def seen(_frame):
+            off = place()
+            if self.game.state != 'victory' or since[0] is None or self.clock[0]-since[0] < form:
+                return None
+            return round(960+960*tan(radians(off))), 440
+        self.native.view_turn = view
+
+        def segment(guard, units):
+            view(units, guard)
+            self.clock[0] += .41        # 真实输入回中、转动和等停合计的时间
+        self.native.weekly_scan_turn = segment
+        self.native.weekly_scan_for_glow = circle
+        turn = runner.turn_rate.TurnRate()
+        with patch.object(runner.turn_rate, 'TURN', turn), patch.object(runner, '_eternal_glow_point', side_effect=seen), \
+                patch.object(runner.turn_rate, 'ready', side_effect=lambda *_: turn.learn(1, rate) if measured else False):
+            return self._run_claim(glow=None, roof=None, prompt_at=2.), len(turns)
+
+    def test_eternal_light_that_forms_slowly_is_found_on_the_second_circle(self):
+        for bearing in (60, 100, 180, -100, -60):
+            with self.subTest(bearing=bearing):
+                self.setUp()
+                result, turns = self.eternal_world(bearing, 1.6)
+                self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+                self.assertGreater(turns, runner.CLAIM_SCAN_STEPS)
+                self.assertLessEqual(turns, 2*runner.CLAIM_SCAN_STEPS+2)
+
+    def test_eternal_second_circle_also_waits_when_the_turn_rate_is_unknown(self):
+        """没量出转角时，第一圈连着转看不到成形的光点，第二圈也要一段一段停下来等。"""
+        for bearing in (60, 100, 180, -100, -60):
+            with self.subTest(bearing=bearing):
+                self.setUp()
+                result, turns = self.eternal_world(bearing, 2.9, measured=False)
+                self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+                self.assertGreater(turns, 0)
+        self.setUp()
+        result, turns = self.eternal_world(100, 999, measured=False)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertEqual((turns, self.game.walked, self.game.claim_clicks), (15, 0, 0))
+        self.assertFalse(self._activities('f'))
+
+    def test_eternal_unknown_turn_rate_stops_once_the_arena_is_gone(self):
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        turned = []
+
+        def turn(guard, units):
+            turned.append(units)
+            if len(turned) == 3:
+                self.game.state = 'elsewhere'
+        self.native.weekly_scan_turn = turn
+        with patch.object(runner, '_eternal_glow_point', return_value=None):
+            result = self._run_claim(glow=None, roof=None)
+        self.assertEqual((len(turned), self.game.walked, self.game.claim_clicks), (3, 0, 0))
+        self.assertIn('接近目标时页面变化，停止移动', result.note)
+
+    def test_eternal_light_already_formed_needs_no_second_circle(self):
+        result, turns = self.eternal_world(100, 0)
+        self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+        self.assertLessEqual(turns, runner.CLAIM_SCAN_STEPS+2)
+
+    def test_eternal_light_that_never_forms_stops_after_two_circles(self):
+        result, turns = self.eternal_world(100, 999)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertEqual((turns, self.game.walked, self.game.claim_clicks), (2*runner.CLAIM_SCAN_STEPS, 0, 0))
 
     def test_turning_stops_once_the_arena_is_gone(self):
         """转到一半换成别的页面，或断线恢复后已经不在场地里：马上停，不再转视角、不抬头、不走也不按键。"""
@@ -1507,8 +2276,18 @@ class WeeklyClaimTests(_FakeGameCase):
                 follower.run.assert_called_once()
                 self.assertFalse(report.pending)
 
+    def test_swallowed_esc_in_the_arena_is_pressed_again(self):
+        result = self._run_claim(prompt_at=99., exit_works=True, lost_escapes=2)
+        self.assertIs(result.returned_home, True)
+        self.assertIs(self.module.halt_on_failure, False)
+        self.assertEqual(self.game.state, 'world')
+        self.assertEqual((self.native.calls.count(('esc',)), self.game.claim_clicks), (4, 0))
+
     def test_no_claims_left_leaves_by_the_notice(self):
-        state = lambda frame: 'exhausted_notice' if frame.state == 'exhausted' else 'other'
+
+        def state(frame):
+            return 'exhausted_notice' if frame.state == 'exhausted' else 'other'
+
         with patch.object(runner, '_claim_visual_state', side_effect=state), \
                 patch.object(runner, '_claim_exhausted_notice', side_effect=lambda task, frame: frame.state == 'exhausted'):
             result = self._run_claim(f_exhausts=True, prompt_at=2.)
@@ -1518,7 +2297,7 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.native.calls.count(('esc',)), 1)
 
     def test_stays_when_it_cannot_leave_or_the_player_should_choose(self):
-        """退不出来就停在原处、后面不做；不许领奖、领奖面板开着时不替玩家退出。"""
+        """退不出来就停在原处，不再按键；不许领奖、领奖面板开着时不替玩家退出，后面也不做。"""
         for name, fields, allowed in (('按 Esc 没反应', dict(prompt_at=99.), True), ('不许领奖', dict(exit_works=True), False),
                                       ('面板开着，精力不够', dict(exit_works=True, energy=59), True)):
             with self.subTest(name):
@@ -1527,7 +2306,9 @@ class WeeklyClaimTests(_FakeGameCase):
                 result = self._run_claim(**fields)
                 self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
                 self.assertIs(result.returned_home, False)
-                self.assertIs(self.module.halt_on_failure, True)
+                # 该留给玩家自己选的照旧停整轮。想退却退不出来时，只读复核一次，真回到了大世界才接着做。
+                self.assertIs(self.module.halt_on_failure, name != '按 Esc 没反应')
+                self.assertFalse(result.navigation_only)
                 self.assertFalse([click for click in self._clicks() if click.startswith('weekly_leave')])
                 self.assertIn(self.game.state, ('victory', 'panel'))
 
@@ -1589,7 +2370,8 @@ class WeeklyClaimTests(_FakeGameCase):
             result = self._run_claim()
         self.assertIs(result.status, ModuleStatus.UNCERTAIN)
         self.assertEqual((result.actions, result.verified_actions), (1, 0))
-        self.assertIn('待核记录', result.note)
+        self.assertIn('周本领奖没看清结果，本轮跳过', result.note)
+        self.assertIn('确认后出错', result.note)
         self.assertTrue(self.gateway.journal.has_pending())
         self.assertEqual((self.game.claim_clicks, self.game.result_clicks), (1, 0))
 
@@ -1601,7 +2383,7 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.state, 'panel')
         self.assertIn('仍未消失', result.note)
         self.assertTrue(self.gateway.journal.has_pending())
-        self.assertIn('仍未消失', self.gateway.journal._read()['uncertain'])
+        self.assertIn('仍未消失', self.gateway.journal.current.uncertain)
         self.assertEqual(len(self._confirm_clicks()), 1)
         self.assertEqual(self.native.calls[-1][:2], ('click', 'weekly_claim_confirm'))
 
@@ -1662,7 +2444,7 @@ class WeeklyClaimTests(_FakeGameCase):
 
 @skipIf(tr is None, '需要 NumPy')
 class WeeklySharedBudgetTests(_FakeGameCase):
-    """重案回顾领奖接入 #435 共享精力预算：额度、待核锁与核验扣费。"""
+    """重案回顾领奖接入 #435 共享精力预算：额度、本轮限制与核验扣费。"""
 
     def setUp(self):
         super().setUp()
@@ -1726,14 +2508,14 @@ class WeeklySharedBudgetTests(_FakeGameCase):
         self.assertEqual(self.shared.spent, 60)
         self.assertIsNotNone(self.shared.pending)
         self.assertTrue(self.journal.has_pending())
-        self.assertEqual(record_kind(self.journal._read()), 'weekly_review')
+        self.assertEqual(self.journal.current.kind, 'weekly_review')
         self.assertTrue(self.journal.for_module('weekly_review').has_pending())
 
         # 后续训练检查账本时看到周本待核，不能把剩余额度当可消费，也不能补药加场。
         self.task.shared_budget.check_records(self.journal)
         self.assertTrue(self.shared.journal_locked)
         self.assertEqual(self.shared.available(balance=240, authorized=60), 0)
-        self.assertIn('上笔消费待核验', self.shared.blocked(60, balance=240, authorized=60))
+        self.assertIn('上笔消费未确认', self.shared.blocked(60, balance=240, authorized=60))
 
     def test_exact_deduction_uses_confirm_and_regen_uses_charge_receipt(self):
         self.game.energy = 106
@@ -1760,6 +2542,122 @@ class WeeklySharedBudgetTests(_FakeGameCase):
         self.assertIsNone(self.shared.balance)
         self.assertIsNone(self.shared.pending)
         self.assertFalse(self.journal.has_pending())
+
+    def test_focus_loss_before_claim_click_withdraws_receipt_and_energy_budget(self):
+        """A5：登记回执后、发点击前失焦，撤回回执与共享预算占用，不锁死精力。"""
+        from src.daily_flow.window_retry import INTERRUPTIONS
+
+        self.game.energy = 120
+        orig_check = self.native.check
+
+        def lose_focus_before_click():
+            if self.journal.has_pending():
+                INTERRUPTIONS.blocked = '窗口失焦'
+                raise RuntimeError('窗口失焦')
+            return orig_check()
+
+        self.native.check = lose_focus_before_click
+        try:
+            result = self._run_claim()
+        finally:
+            INTERRUPTIONS.clear()
+
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('未发出点击', result.note)
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertFalse(self.journal.has_pending())
+        self.assertIsNone(self.shared.pending)
+        self.assertFalse(self.task.shared_budget.locked)
+        self.assertEqual((self.shared.spent, self.shared.remaining), (0, 120))
+        self.task.shared_budget.check_records(self.journal)
+        self.assertFalse(self.shared.journal_locked)
+
+    def test_reserve_shortfall_on_detail_page_stops_before_battle(self):
+        """A6：首场余额 80、预留 30 时，入场前在详情页复读余额直接停手，不白打一场。"""
+        self.game.energy = 80
+        self._set_budget(120, reserve=30)
+        original_read = self._read
+
+        def detail_energy_read(task, frame, region):
+            if frame.state == 'detail' and tuple(region) == runner.DETAIL_ENERGY_REGION:
+                return [SimpleNamespace(text=f'{self.game.energy}/{self.game.cap}', x=.90, y=.055)]
+            return original_read(task, frame, region)
+
+        battle = self._battle()
+        with patch.object(runner, '_read', side_effect=detail_energy_read), \
+                patch.object(runner.combat, 'run_combat', battle):
+            with acquire_window_lease() as lease:
+                result = self.module.run(self.task, lease, self.gateway)
+
+        self.assertIs(result.status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertIs(result.returned_home, True)
+        self.assertEqual((result.actions, result.verified_actions), (0, 0))
+        self.assertIn('余额 80 扣除 60 后低于预留 30', result.note)
+        battle.assert_not_called()
+        self.assertNotIn('weekly_enter', [c[1] for c in self.native.calls if c[0] == 'click'])
+        self.assertEqual(self.game.state, 'world')
+        self.assertEqual(self.shared.spent, 0)
+        self.assertIsNone(self.shared.pending)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_detail_budget_shortfall_followed_by_unknown_or_reconnect_does_not_enter(self):
+        """A6 边界：首次读到余额不足预留后，后续帧读不到余额或恢复代次变化时绝不错误推进进本。"""
+        for mode in ('unknown', 'reconnect'):
+            with self.subTest(mode=mode):
+                self.game.state = 'world'
+                self.game.energy = 80
+                self.native.calls.clear()
+                self._set_budget(120, reserve=30)
+                original_read = self._read
+                energy_reads = [0]
+                epoch = [0]
+
+                def flaky_read(task, frame, region):
+                    if frame.state == 'detail' and tuple(region) == runner.DETAIL_ENERGY_REGION:
+                        energy_reads[0] += 1
+                        if energy_reads[0] == 1:
+                            return [SimpleNamespace(text='80/240', x=.90, y=.055)]
+                        if mode == 'unknown':
+                            return []
+                        epoch[0] += 1
+                        return [SimpleNamespace(text='80/240', x=.90, y=.055)]
+                    return original_read(task, frame, region)
+
+                battle = self._battle()
+                with patch.object(runner, '_read', side_effect=flaky_read), \
+                        patch.object(runner, 'recoveries', side_effect=lambda: epoch[0]), \
+                        patch.object(runner.combat, 'run_combat', battle):
+                    with acquire_window_lease() as lease:
+                        result = self.module.run(self.task, lease, self.gateway)
+
+                self.assertIs(result.status, ModuleStatus.FAILED)
+                self.assertIs(result.returned_home, True)
+                self.assertIn('复核详情页精力余额未确认', result.note)
+                battle.assert_not_called()
+                self.assertNotIn('weekly_enter', [c[1] for c in self.native.calls if c[0] == 'click'])
+                self.assertEqual(self.shared.spent, 0)
+                self.assertIsNone(self.shared.pending)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_expected_remaining_mismatch_on_detail_page_stops_without_battle(self):
+        """恢复核对本轮证据：详情页剩余次数与上一场领奖后不一致时，不开战直接退回大世界。"""
+        for actual in (3, 1):
+            with self.subTest(actual=actual):
+                self.game.state = 'world'
+                self.game.remaining = actual
+                self.native.calls.clear()
+                self.module.expected_remaining = 2
+                battle = self._battle()
+                with patch.object(runner.combat, 'run_combat', battle):
+                    with acquire_window_lease() as lease:
+                        result = self.module.run(self.task, lease, self.gateway)
+                self.assertIs(result.status, ModuleStatus.NOT_AUTHORIZED)
+                self.assertIs(result.returned_home, True)
+                self.assertIn(f'{actual}/3', result.note)
+                self.assertIn('2/3', result.note)
+                battle.assert_not_called()
+                self.assertNotIn('weekly_enter', [c[1] for c in self.native.calls if c[0] == 'click'])
+                self.assertEqual(self.game.state, 'world')
 
 
 
@@ -1850,14 +2748,161 @@ class WeeklySharedBudgetTests(_FakeGameCase):
                 self.assertEqual(self.shared.spent, 0)
                 self.assertNotIn(('esc',), self.native.calls)
 
-    def test_direct_world_does_not_verify_charge_or_press_esc(self):
+    def test_return_to_world_reopens_only_the_same_detail_once(self):
+        original = self.task.executor.next_frame
+
+        def frame():
+            current = original()
+            if self.game.result_clicks and current.state == 'detail':
+                current.state = 'claim_return_detail'
+            return current
+
+        self.task.next_frame = self.task.executor.next_frame = frame
         self.game.result_returns_detail = False
-        result = self._run_claim()
-        self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=False):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
         self.assertTrue(result.returned_home)
-        self.assertTrue(self.journal.has_pending())
-        self.assertEqual(self.shared.spent, 0)
+        self.assertFalse(self.journal.has_pending())
+        self.assertEqual((self.shared.spent, self.game.claim_clicks, self.game.result_clicks), (60, 1, 1))
+        self.assertEqual(self.native.calls.count(('key', 'f2')), 2)
+        clicks = [c[1] for c in self.native.calls if c[0] == 'click']
+        self.assertEqual(clicks[clicks.index('weekly_claim_result_confirm')+1:], ['weekly_category', 'weekly_card'])
+
+    def test_direct_world_popup_prevents_the_extra_f2_and_keeps_the_hold(self):
+        self.game.result_returns_detail = False
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=True):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+        self.assertTrue(self.journal.has_pending() and self.shared.pending)
+        self.assertEqual((self.game.claim_clicks, self.game.result_clicks, self.shared.spent), (1, 1, 0))
+        self.assertEqual(self.native.calls.count(('key', 'f2')), 1)
         self.assertNotIn(('esc',), self.native.calls)
+
+    def test_direct_world_without_readable_detail_keeps_the_charge_unconfirmed(self):
+        self.game.result_returns_detail = False
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=False):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+        self.assertFalse(result.returned_home)
+        self.assertTrue(self.journal.has_pending())
+        self.assertEqual((self.shared.spent, self.game.claim_clicks), (0, 1))
+        self.assertNotIn(('esc',), self.native.calls)
+
+    def test_direct_world_review_with_only_first_card_skips_click_and_keeps_hold(self):
+        """复查路径目标第二卡但始终只看到首卡时，绝不点击 weekly_card，保留待核验安全停手。"""
+        base_read = self._read
+
+        def custom_read(task, frame, region):
+            if self.game.result_clicks and frame.state == 'cards':
+                if tuple(region) == runner.CARDS_REGION:
+                    return self._words(wr.DUNGEONS[0], '前往', '60')
+                if tuple(region) == runner.CATEGORY_REGION:
+                    return self._words('重案回顾')
+            return base_read(task, frame, region)
+
+        self.game.result_returns_detail = False
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=False), \
+                patch.object(runner, '_read', side_effect=custom_read):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+        self.assertFalse(result.returned_home)
+        self.assertTrue(self.journal.has_pending() and self.shared.pending)
+        self.assertEqual((self.shared.spent, self.game.claim_clicks, self.game.result_clicks), (0, 1, 1))
+        clicks = [c[1] for c in self.native.calls if c[0] == 'click']
+        self.assertEqual(clicks[clicks.index('weekly_claim_result_confirm')+1:], ['weekly_category'])
+
+    def test_direct_world_review_waits_for_second_card_before_clicking_detail(self):
+        """复查路径先只看到首卡、等待恢复看到第二卡后再点击进入详情页完成核验。"""
+        original = self.task.executor.next_frame
+        base_read = self._read
+        review_card_reads = [0]
+
+        def frame():
+            current = original()
+            if self.game.result_clicks and current.state == 'detail':
+                current.state = 'claim_return_detail'
+            return current
+
+        def custom_read(task, current, region):
+            if self.game.result_clicks and current.state == 'cards':
+                if tuple(region) == runner.CARDS_REGION:
+                    review_card_reads[0] += 1
+                    # 前 3 次读卡片区（包含 _classify 与 _visible_cards）只露出首卡，之后两卡恢复
+                    if review_card_reads[0] <= 4:
+                        return self._words(wr.DUNGEONS[0], '前往', '60')
+                if tuple(region) == runner.CATEGORY_REGION:
+                    return self._words('重案回顾')
+            return base_read(task, current, region)
+
+        self.task.next_frame = self.task.executor.next_frame = frame
+        self.game.result_returns_detail = False
+        with patch('src.daily_flow.mode_prompt.dialog_buttons', return_value=False), \
+                patch.object(runner, '_read', side_effect=custom_read):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+        self.assertTrue(result.returned_home)
+        self.assertFalse(self.journal.has_pending())
+        self.assertEqual((self.shared.spent, self.game.claim_clicks, self.game.result_clicks), (60, 1, 1))
+        self.assertGreater(review_card_reads[0], 4)
+        clicks = [c[1] for c in self.native.calls if c[0] == 'click']
+        self.assertEqual(clicks[clicks.index('weekly_claim_result_confirm')+1:], ['weekly_category', 'weekly_card'])
+
+    def test_focus_lost_leaving_verified_detail_never_restarts_or_runs_follower(self):
+        from src.daily_flow.window_retry import INTERRUPTIONS, blocked
+        self.addCleanup(INTERRUPTIONS.clear)
+        follower = SimpleNamespace(module_id='mail', title='邮件', order=99, evidence_level=EvidenceLevel.PC_TEST,
+                                   run=Mock())
+        self.task.wait_window_ready = Mock(return_value=True)
+
+        def lost(guard):
+            self.assertEqual(self.shared.spent, 60)
+            self.assertFalse(self.gateway.journal.has_pending())
+            raise blocked('窗口失焦')
+
+        self.native.send_reward_esc = lost
+        with patch.object(runner.combat, 'run_combat', self._battle()):
+            report = DailyOrchestrator(self.task, [self.module, follower], self.gateway).run()
+        self.assertTrue(report.round_stopped)
+        self.assertFalse(report.pending)
+        self.assertEqual((self.shared.spent, self.shared.pending, self.game.claim_clicks), (60, None, 1))
+        self.assertEqual(report.verified_count, 1)
+        self.assertEqual(report.modules[0].status, ModuleStatus.NOT_RETURNED)
+        follower.run.assert_not_called()
+        self.task.wait_window_ready.assert_not_called()
+        self.task.recover_daily.assert_not_called()
+
+    def test_confirmed_charge_stays_final_when_escape_never_works(self):
+        self.game.claim_return_esc_works = False
+        result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertFalse(result.returned_home or self.journal.has_pending())
+        self.assertEqual((self.shared.spent, self.shared.remaining, self.game.claim_clicks), (60, 60, 1))
+        self.assertEqual(result.verified_actions, 1)
+
+    def test_verified_claim_that_cannot_leave_is_not_repeated_and_the_daily_may_go_on(self):
+        """领到了却退不回去：不重领、不重打。只读确认回到大世界就接着做，中途失过焦则照旧停。"""
+        from src.daily_flow.window_retry import blocked
+        self.addCleanup(INTERRUPTIONS.clear)
+        for focus_lost, home, runs in ((False, 'home', 1), (False, None, 0), (True, 'home', 0)):
+            with self.subTest(focus_lost=focus_lost, home=home):
+                self.setUp()
+                self.game.claim_return_esc_works = False
+                self.task.recover_daily.return_value = home
+                self.task.wait_window_ready = Mock(return_value=True)
+                if focus_lost:
+                    escape = self.native.send_reward_esc
+                    self.native.send_reward_esc = lambda guard: (escape(guard), blocked('窗口失焦'))
+                follower = SimpleNamespace(module_id='mail', title='邮件', order=99, evidence_level=EvidenceLevel.PC_TEST,
+                                           run=Mock(return_value=ModuleResult('mail', ModuleStatus.COMPLETED, returned_home=True)))
+                with patch.object(runner.combat, 'run_combat', self._battle()) as fight:
+                    report = DailyOrchestrator(self.task, [self.module, follower], self.gateway).run()
+                fight.assert_called_once()
+                self.assertEqual((self.game.claim_clicks, self.shared.spent, report.verified_count), (1, 60, 1))
+                self.assertEqual(follower.run.call_count, runs)
+                self.assertEqual(self.task.recover_daily.call_count, int(not focus_lost))
+                if not focus_lost:
+                    self.assertNotIn('can_return', self.task.recover_daily.call_args.kwargs)
 
     def test_unreadable_detail_energy_after_claim_keeps_pending_without_retry(self):
         self.game.energy = 240
@@ -1866,7 +2911,7 @@ class WeeklySharedBudgetTests(_FakeGameCase):
         self.assertIn('未读到符合本次消耗', result.note)
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertTrue(self.journal.has_pending())
-        self.assertEqual(record_kind(self.journal._read()), 'weekly_review')
+        self.assertEqual(self.journal.current.kind, 'weekly_review')
         self.assertIsNotNone(self.shared.pending)
         self.assertEqual(self.shared.spent, 0)
         self.assertIsNone(self.shared.balance)
@@ -1877,6 +2922,7 @@ class WeeklySharedBudgetTests(_FakeGameCase):
             with self.subTest(delta=delta):
                 self.game.state = 'world'
                 self.game.energy = 106
+                self.game.remaining = 2
                 self.game.claim_clicks = 0
                 self.game.glow = (960, 300)
                 self.game.prompt = False
@@ -2051,7 +3097,6 @@ class _RealFrameGlowCase(TestCase):
 
     def test_real_glow_line_cannot_override_missing_orb_candidate(self):
         """白发帧的_raw竖线检测仍有输出；没有通过几何门槛的候选时必须早退None。"""
-        import cv2
         frame = self._frame('14')
         self.assertIsNotNone(runner._glow_line(frame))
         self.assertIsNone(runner._glow_point(frame))

@@ -2,7 +2,7 @@
 # [LINUX-PORT-CRITICAL] Pure Linux driver adapter for ok-sp on Gamescope (Vulkan + libei)
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -13,7 +13,6 @@ import psutil
 
 from src.config import GAME_EXE
 from src.daily_flow.camera_turn import check_run, check_view_turn, turn
-from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
 from src.estate_run import BONUS, ESC, INCOME, button
 from src.resolution import client_point, supported_size
 
@@ -137,8 +136,6 @@ class LinuxLiveInput:
     uses_driver_guard = True
 
     def __init__(self, capture, backend, *, refresh: bool = False, background: bool = False):
-        if LOCK.exists():
-            raise RuntimeError('上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。')
         if capture is None:
             raise RuntimeError('缺少截图后端，未发送输入。')
         if backend is None:
@@ -186,10 +183,11 @@ class LinuxLiveInput:
             raise RuntimeError('输入后端不可用，未发送输入。')
         return True
 
-    def _wait_keys_clear(self, guard, *, ours=None, retries=1):
-        """兼容上游按键清理检查契约；Linux 通过 guard 与 clickable 校验运行态。"""
+    def _wait_keys_clear(self, guard, *, ours=None, retries=1) -> bool:
+        """兼容上游按键清理检查契约；返回是否曾等待人工松键（Linux 不阻塞，始终 False）。"""
         guard()
-        return self.clickable()
+        self.clickable()
+        return False
 
     @property
     def busy(self) -> bool:
@@ -284,7 +282,7 @@ class LinuxLiveInput:
             if started and bool(getattr(self.backend, '_is_emulating', False)):
                 stop()
 
-    def click_client(self, action, point, guard):
+    def click_client(self, action, point, guard, *, once=None):
         x, y = point
         if not (0 <= x < 1920 and 0 <= y < 1080):
             raise RuntimeError('目标超出客户区')
@@ -307,8 +305,9 @@ class LinuxLiveInput:
             time.sleep(hover_wait)
             guard()
             self.clickable()
-            # 在同一次 libei 模拟周期及锁/帧内重发目标坐标并按下。
-            self.click(*client, name=action, down_time=down_time)
+            # 在同一次 libei 模拟周期及锁/帧内重发目标坐标并按下；进入 once 后不撤回。
+            with once or nullcontext():
+                self.click(*client, name=action, down_time=down_time)
 
     def _check_binding(self):
         """核对窗口绑定与尺寸仍有效（与 estate_live 接口对齐）。"""
@@ -631,12 +630,17 @@ class LinuxLiveInput:
             except Exception:
                 pass
 
+    def on_visible(self, visible: bool) -> None:
+        """接收 OK 的窗口可见性通知（前台状态在每次输入前实时核对）。"""
+
     def close(self):
         self.release_all()
         if self.hwnd_window is not None:
             monitors = getattr(self.hwnd_window, 'visible_monitors', None)
             if isinstance(monitors, list) and self in monitors:
                 monitors.remove(self)
+
+    on_destroy = close
 
 
 class LinuxEstateInput(LinuxLiveInput):
@@ -664,18 +668,12 @@ class LinuxEstateInput(LinuxLiveInput):
             if action in (BONUS, INCOME):
                 if self.pending is not None:
                     raise RuntimeError('上一笔提交尚未核验，未点击。')
-                LOCK.parent.mkdir(exist_ok=True)
-                with LOCK.open('x', encoding='utf8') as f:
-                    self.pending = action
-                    f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + action)
-                    f.flush()
-                    os.fsync(f.fileno())
+                self.pending = action
             self.click(*client, name=action, down_time=0.06)
 
     def confirmed(self, action):
         if self.pending != action:
             raise RuntimeError('提交与回执不匹配。')
-        LOCK.unlink()
         self.pending = None
 
 
@@ -695,10 +693,13 @@ class LinuxInteractionFacade:
             raise AttributeError(name)
         return getattr(backend, name)
 
-    def foreground_input(self) -> LinuxLiveInput:
+    def foreground_input(self, *, no_steal_focus: bool = False) -> LinuxLiveInput:
         capture = self._dm.capture_method
         backend = self._raw_backend()
         return LinuxLiveInput(capture, backend)
+
+    def post_enabled(self) -> bool:
+        return False
 
     def background_input(self) -> LinuxLiveInput:
         capture = self._dm.capture_method
@@ -727,8 +728,11 @@ class _BoundInteractionProxy:
     def __getattr__(self, name):
         return getattr(self._raw, name)
 
-    def foreground_input(self) -> LinuxLiveInput:
+    def foreground_input(self, *, no_steal_focus: bool = False) -> LinuxLiveInput:
         return LinuxLiveInput(self._dm.capture_method, self._raw)
+
+    def post_enabled(self) -> bool:
+        return False
 
     def background_input(self) -> LinuxLiveInput:
         return LinuxLiveInput(self._dm.capture_method, self._raw, background=True)
@@ -774,9 +778,12 @@ def adapt_interaction_class(base_cls):
     class _OkSpLinuxInteraction(base_cls):
         _oksp_adapted = True
 
-        def foreground_input(self) -> LinuxLiveInput:
+        def foreground_input(self, *, no_steal_focus: bool = False) -> LinuxLiveInput:
             attach_capture_compat(self.capture)
             return LinuxLiveInput(self.capture, self)
+
+        def post_enabled(self) -> bool:
+            return False
 
         def estate_input(self) -> LinuxEstateInput:
             attach_capture_compat(self.capture)
@@ -828,15 +835,17 @@ def attach_device_manager(device_manager) -> None:
         device_manager._oksp_do_start_wrapped = True
 
 
-def window_ready() -> str | None:
+def window_ready(require_release: bool = True, native=None) -> str | None:
     """Read-only check whether the bound Linux game window exists and is foreground."""
-    try:
-        from ok import og
-        dm = getattr(og, 'device_manager', None)
-        cap = getattr(dm, 'capture_method', None) if dm is not None else None
-        win = getattr(cap, 'hwnd_window', None) if cap is not None else None
-    except Exception:
-        return None
+    win = getattr(native, 'hwnd_window', None) if native is not None else None
+    if win is None:
+        try:
+            from ok import og
+            dm = getattr(og, 'device_manager', None)
+            cap = getattr(dm, 'capture_method', None) if dm is not None else None
+            win = getattr(cap, 'hwnd_window', None) if cap is not None else None
+        except Exception:
+            return None
     if win is None:
         return '未绑定游戏窗口'
     if not getattr(win, 'exists', False):

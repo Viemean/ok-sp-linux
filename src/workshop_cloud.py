@@ -1,21 +1,27 @@
 """工坊连接。浏览器处理 GitHub OAuth，桌面端只保留工坊会话。"""
+from functools import cached_property
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 import json
 import os
 import re
 import secrets
 
 from src import workshop as ws
-from src.atomic_io import atomic_write_bytes
+from src.atomic_io import atomic_write_bytes, atomic_write_json
 
 DEFAULT = 'https://ok-sp-workshop.3131763179.workers.dev'
 MAX_ZIP = 8 * 1024 * 1024
 ROUTE_TYPE = ('gather_route', 2)
 ROUTE_LIMIT = 2 * 1024 * 1024
 LOCAL = 'http://127.0.0.1:8787'
+# 本机留一份上次的公开目录，只存这些字段，不存点赞、收藏等账号信息。
+PUBLIC = ('kind', 'schema', 'slug', 'hash', 'version', 'minimum', 'status', 'tags', 'rating', 'title', 'description',
+          'category', 'id', 'revision', 'author', 'updated', 'downloads', 'likes', 'ratings', 'notes', 'cover', 'bytes')
+IDLE = 60
 
 
 @dataclass(frozen=True)
@@ -50,11 +56,17 @@ class Work(ws.WorkInfo):
     def code(self):
         return f'SP-{self.number}'
 
+    @cached_property
+    def _search_text(self):
+        return ' '.join((self.id, self.name, self.description, self.category, '@'+self.author,
+                         self.code, *self.tags)).casefold()
+
     def matches(self, query, category=''):
-        haystack = ' '.join((self.id, self.name, self.description, self.category, '@'+self.author,
-                              self.code, *self.tags)).casefold()
-        return (not category or category == self.category) and all(
-            q.lstrip('#') in haystack for q in query.casefold().split())
+        if category and category != self.category:
+            return False
+        if not query:
+            return True
+        return all(word.lstrip('#') in self._search_text for word in query.casefold().split())
 
 
 def _read_json(data, *, listing=False):
@@ -138,6 +150,32 @@ def parse(row):
                 status=status, reason=row.get('reason') or '', size=integer('bytes', 1, MAX_ZIP))
 
 
+@dataclass(frozen=True)
+class Upload:
+    file: str
+    limit: int
+    label: str
+    large: str      # 超限时怎么办
+
+
+# 桌面端能提交的纯数据作品。
+UPLOADS = {
+    'gather_route': Upload('route.json', ROUTE_LIMIT, '路线', '分享文件不能超过 2 MiB，请分段录制'),
+    'axis': Upload('axis.json', ws.LIMIT, '战斗轴', '战斗轴文件不能超过 256 KiB，请删减步骤或备注'),
+}
+
+
+class Refused(ValueError):
+    """投稿没有被接收，改好后可以再提交。"""
+
+
+class Expired(Refused):
+    """登录已失效，重新登录后可以再试。"""
+
+    def __init__(self):
+        super().__init__('登录已失效，请重新登录工坊')
+
+
 class NotFound(ValueError):
     """服务明确表示该作品已不可见。"""
 
@@ -157,17 +195,56 @@ class Client:
         self.origin = workshop_origin(origin)
         directory = Path(folder or ws.ROOT.parent/'configs'/'workshop')
         self.path = directory/(sha256(self.origin.encode()).hexdigest()[:20]+'.bin')
+        self.catalog = self.path.with_suffix('.catalog.json')
+        self.used = 0
         self.token = ''
-        if self.path.exists():
+        self.stamp = None
+        self.sync()
+
+    def sync(self):
+        """别的窗口登录或退出后，重新读取同一份会话。返回会话文件有没有变。"""
+        stamp = self._stamp()
+        if stamp == self.stamp:
+            return False
+        self.stamp, self.token = stamp, ''
+        if stamp:
             try:
                 raw = self.path.read_text(encoding='ascii').strip()
                 if re.fullmatch('[a-f0-9]{64}', raw):
                     self.token = raw
             except (OSError, UnicodeDecodeError):
                 self.token = ''
+        return True
+
+    def _stamp(self):
+        try:
+            info = self.path.stat()
+            return info.st_mtime_ns, info.st_size
+        except OSError:
+            return None
+
+    @cached_property
+    def session(self):
+        """读取时复用连接，省去每次握手。不收 Cookie，登录只靠请求头。"""
+        from http.cookiejar import DefaultCookiePolicy
+        import requests
+        session = requests.Session()
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        return session
+
+    def _get(self, url, **options):
+        # 闲置久了可能已换过网络或代理，旧连接不再用。
+        if monotonic()-self.used > IDLE:
+            self.session.close()
+        self.used = monotonic()
+        try:
+            return self.session.request('GET', url, **options)
+        except OSError:
+            self.session.close()
+            raise
 
     def request(self, endpoint, data=None, limit=2*1024*1024, binary=False, public=False,
-                *, route_file=None):
+                *, upload=None, kind=''):
         import requests
         headers = {'X-Workshop': '1'}
         if endpoint.startswith(('works?', 'works/', 'download/', 'vote/')) or endpoint in ('publish', 'publish/quota'):
@@ -175,23 +252,30 @@ class Client:
         if self.token and not public:
             headers['Authorization'] = 'Bearer '+self.token
         body = {'json': data}
-        if route_file is not None:
+        if upload is not None:
+            form = UPLOADS[kind]
             if endpoint != 'publish' or not self.token or public:
-                raise ValueError('请先在创意工坊登录，再提交路线')
-            if not 0 < len(route_file) <= ROUTE_LIMIT:
-                raise ValueError('分享文件不能超过 2 MiB，请分段录制')
-            body = {'data': data, 'files': {'file': ('route.json', route_file, 'application/json')}}
-        with requests.request('GET' if data is None else 'POST', self.origin+'/api/v1/'+endpoint,
-                              headers=headers, **body, stream=True, timeout=(5, 18), allow_redirects=False) as res:
+                raise Refused(f'请先在创意工坊登录，再提交{form.label}')
+            if not 0 < len(upload) <= form.limit:
+                raise Refused(form.large)
+            body = {'data': data, 'files': {'file': (form.file, upload, 'application/json')}}
+        url = self.origin+'/api/v1/'+endpoint
+        options = dict(headers=headers, stream=True, timeout=(5, 18), allow_redirects=False)
+        # 提交不复用连接，避免旧连接断开时弄不清有没有送达。
+        with self._get(url, **options) if data is None else requests.request('POST', url, **body, **options) as res:
             if res.status_code in (404, 410) and endpoint.startswith('works/'):
                 raise NotFound('未找到作品')
-            if route_file is not None and res.status_code != 201:
-                raise ValueError({401: '登录已失效，请重新登录工坊', 403: '当前账号不能投稿',
-                                  409: '路线已投稿或版本重复，请查看我的投稿',
-                                  413: '路线文件过大，请分段录制', 429: '投稿次数受限，请稍后再试',
-                                  400: '工坊未接受路线，请核对格式与投稿信息'}.get(
-                                      res.status_code, '未确认投稿结果，请先查我的投稿'))
-            if route_file is None and res.status_code != 200:
+            if res.status_code == 401:
+                raise Expired
+            if upload is not None and res.status_code != 201:
+                reason = {403: '当前账号不能投稿',
+                          409: f'{form.label}已投稿或版本重复，请查看我的投稿',
+                          413: form.large, 429: '投稿次数受限，请稍后再试',
+                          400: f'工坊未接受{form.label}，请核对格式与投稿信息'}.get(res.status_code)
+                if reason:
+                    raise Refused(reason)
+                raise ValueError('未确认投稿结果，请先查我的投稿')
+            if upload is None and res.status_code != 200:
                 raise ValueError('请求未完成，请检查登录状态或刷新目录')
             buf = bytearray()
             for chunk in res.iter_content(65536):
@@ -206,16 +290,30 @@ class Client:
         rows = data['items']
         if not isinstance(rows, list) or len(rows) > 150:
             raise ValueError('无效的工坊目录')
-        items = []
+        items, public = [], []
         for row in rows:
             try:
                 items.append(parse(row))
+                public.append({key: row[key] for key in PUBLIC if key in row})
             except (KeyError, TypeError, ValueError, OverflowError):
                 # 单条异常投稿不能影响其他作者的作品。
                 continue
         if rows and not items:
             raise ValueError('没有有效的工坊数据')
+        if tab == 'all':
+            try:
+                atomic_write_json(self.catalog, {'items': public})
+            except (OSError, ValueError):  # 磁盘写不进，或文字存不成 UTF-8
+                pass  # 只影响断网时的显示
         return tuple(items), user['login'] if user else ''
+
+    def remembered(self):
+        """上次读到的公开目录，打开时先显示。安装前仍会联网核对。"""
+        try:
+            rows = _read_json(self.catalog.read_bytes(), listing=True)['items']
+            return tuple(parse(dict(row, liked=0, saved=0, follow=0, stars=0)) for row in rows)
+        except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            return ()
 
     def vote(self, item, key, value):
         self.request(f'vote/{item.number}', {'key': key, 'value': value})
@@ -286,6 +384,7 @@ class Client:
             tmp.unlink(missing_ok=True)
             raise
         tmp.replace(self.path)
+        self.stamp = self._stamp()
         self.token = token
         return True
 
@@ -295,6 +394,7 @@ class Client:
         finally:
             self.token = ''
             self.path.unlink(missing_ok=True)
+            self.stamp = None
 
     def _download(self, item):
         if not item.compatible or item.status != 'published':

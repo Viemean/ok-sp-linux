@@ -16,8 +16,17 @@ THEORY_GOAL = 1000  # 「理论与实践」第一项目标
 FAST_TAP_SECONDS = .07
 FAST_TAP_INTERVAL = .10
 MAX_LEAVE_CLICKS = 4
+MAX_ESCAPE_ATTEMPTS = 3
+BUSINESS_PAGES = frozenset(('beans', 'extras', 'brew', 'foam'))
 LEAVE_RETRY_SECONDS = .35
+LAST_STAGE_WAIT_SECONDS = 5
+FINISH_RECHECK_MISSES = 5
+FINISH_WAIT_SECONDS = 6.0
 REGEN = 2       # 从领奖前读数到点「跳过」只有几秒，与历练相同，最多容许恢复 2 点
+
+
+class _FinishRecheckMiss(Exception):
+    """收尾无消费按钮悬停复核不符：本次未点击，放弃旧目标重新确认。"""
 
 
 def _same_balance(now, energy, spare):
@@ -47,9 +56,11 @@ def finish(task, native, journal, read_frame, matcher, guard, *, skip_energy=Non
         frame = read_frame()
         return check(frame, task, matcher(frame))
 
-    def stable(check):
+    def stable(check, *, budget=None, deadline=None):
         previous = None
-        for _ in range(24):
+        checks = budget if budget is not None else [24]
+        while checks[0] > 0 and (deadline is None or monotonic() < deadline):
+            checks[0] -= 1
             before = recoveries()
             current = observe(check)
             if before == recoveries() and current and current == previous:
@@ -61,20 +72,32 @@ def finish(task, native, journal, read_frame, matcher, guard, *, skip_energy=Non
         def verify():
             guard()
             if getattr(native, 'point', None) is not None and observe(check) != point:
-                raise RuntimeError('咖啡结算或结束提示已变化，停止点击')
+                raise _FinishRecheckMiss
             guard()
 
         journal.assert_clear()
         native.click_client(action, point, verify)
 
+    def confirm_and_click(action, check):
+        budget, deadline, misses = [24], monotonic() + FINISH_WAIT_SECONDS, 0
+        while misses < FINISH_RECHECK_MISSES and budget[0] > 0 and monotonic() < deadline:
+            point = stable(check, budget=budget, deadline=deadline)
+            if not point:
+                return False
+            try:
+                click(action, check, point)
+                return True
+            except _FinishRecheckMiss:
+                misses += 1
+                task.sleep(.12)
+        return False
+
     if skip_energy is not None:
         def skip(frame, task, hit):
             return skip_point(frame, task, hit, skip_energy, spare=spare)
 
-        point = stable(skip)
-        if not point:
+        if not confirm_and_click('activity_result', skip):
             return '未确认跳过并退出'
-        click('activity_result', skip, point)
         task.info_set('当前操作', '跳过并退出')
 
     def listing(frame, task, hit):
@@ -87,10 +110,21 @@ def finish(task, native, journal, read_frame, matcher, guard, *, skip_energy=Non
                 and first_gift(frame, task, lambda key, *box: hit('coffee_' + key, *box)))
 
     # 首通的关点过「跳过」还有一页奖励，点「退出」才回列表。领完奖的页面也是这两个按钮，不重复点。
-    arrived = stable(lambda *seen: listing(*seen) or skip_energy is not None and gift(*seen))
-    if arrived and arrived is not True:
-        click('activity_result', gift, arrived)
-        arrived = stable(listing)
+    budget, deadline, misses = [24], monotonic() + FINISH_WAIT_SECONDS, 0
+    arrived = None
+    while misses < FINISH_RECHECK_MISSES and budget[0] > 0 and monotonic() < deadline:
+        arrived = stable(lambda *seen: listing(*seen) or skip_energy is not None and gift(*seen),
+                         budget=budget, deadline=deadline)
+        if not arrived or arrived is True:
+            break
+        try:
+            click('activity_result', gift, arrived)
+            arrived = stable(listing)
+            break
+        except _FinishRecheckMiss:
+            arrived = None
+            misses += 1
+            task.sleep(.12)
     if not arrived:
         return '未确认营业列表'
     journal.assert_clear()
@@ -103,10 +137,8 @@ def finish(task, native, journal, read_frame, matcher, guard, *, skip_energy=Non
         if state.get('page') == 'workshop_exit':
             return state['click']
 
-    point = stable(workshop_exit)
-    if not point:
+    if not confirm_and_click('activity_workshop_exit', workshop_exit):
         return '未确认退出提示'
-    click('activity_workshop_exit', workshop_exit, point)
     task.info_set('当前操作', '已点击「退出」')
     return '已点击「退出」'
 
@@ -148,6 +180,18 @@ class IdlePlayer(Player):
         self._next_key_tries = 0
         self._next_key_at = 0.0
         self.leave_clicks = 0
+        self.escape_retries = 0
+        self.escape_retry = False
+        self._escape_confirm = 0
+        self._escape_epoch = None
+        self._last_locked_since = None
+
+    def resume_after_pause(self, seconds):
+        super().resume_after_pause(seconds)
+        if self._last_locked_since is not None:
+            self._last_locked_since += seconds
+        self._escape_confirm = 0
+        self._escape_epoch = None
 
     def _delivery(self, frame, task):
         income = _income(frame, task)
@@ -174,13 +218,39 @@ class IdlePlayer(Player):
             self.cup_step = None
             return {'page': 'idle_escape', 'label': f'已完成 {self.cups_completed} 杯，退出经营'}
 
+    def escape_interrupted(self):
+        if self.ending == 'escape':
+            self.escape_retry = True
+            self._escape_confirm = 0
+            self._escape_epoch = None
+
     def escape_sent(self):
         if self.ending != 'escape':
             raise RuntimeError('咖啡退出状态不一致，未继续')
+        self.escape_retry = False
+        self._escape_confirm = 0
+        self._escape_epoch = None
         self.ending = 'pause'
+
+    def confirm_escape_retry(self, frame, task, hit):
+        """补按 Esc 前再核对一张新帧：暂停菜单优先，非明确经营页则放弃本次补按。"""
+        if self.ending != 'escape':
+            return False
+        if frame is not None and coffee_reward.error_dialog(frame):
+            self.escape_interrupted()
+            return False
+        if coffee_business.end_step(frame, task, 'pause').get('page') == 'leave':
+            self.escape_sent()
+            return False
+        if super().step(frame, task, hit).get('page') in BUSINESS_PAGES:
+            return True
+        self.escape_interrupted()
+        return False
 
     def after_click(self, state, task):
         page = state.get('page')
+        if page in ('list', 'select', 'campaign_exit'):
+            self._last_locked_since = None
         if page == 'campaign_exit':
             self.failed = True
             self.ending = 'failed'
@@ -212,6 +282,39 @@ class IdlePlayer(Player):
 
     def step(self, frame, task, hit):
         if self.ending == 'escape':
+            if not self.escape_retry:
+                return {'page': 'transition'}
+            if frame is not None and coffee_reward.error_dialog(frame):
+                self._escape_confirm = 0
+                self._escape_epoch = None
+                return {'page': 'transition'}
+            # 发 Esc 时失焦：恢复后先看暂停菜单是否已打开，避免再按一次把暂停关掉。
+            pause = coffee_business.end_step(frame, task, 'pause')
+            if pause.get('page') == 'leave':
+                self.escape_sent()
+                return {**pause, 'page': 'idle_leave'}
+            if self.escape_retries >= MAX_ESCAPE_ATTEMPTS:
+                self._escape_confirm = 0
+                self._escape_epoch = None
+                return {'page': 'transition'}
+            # 恢复后需连续两张同代新帧确认仍在明确经营页；遇过场、未知、重连或再次遮挡则清空计数不补按。
+            epoch = recoveries()
+            if super().step(frame, task, hit).get('page') in BUSINESS_PAGES:
+                if self._escape_epoch != epoch:
+                    self._escape_confirm = 1
+                    self._escape_epoch = epoch
+                else:
+                    self._escape_confirm += 1
+                if self._escape_confirm >= 2:
+                    self.escape_retries += 1
+                    self.escape_retry = False
+                    self._escape_confirm = 0
+                    self._escape_epoch = None
+                    return {'page': 'idle_escape', 'retry': True,
+                            'label': f'已完成 {self.cups_completed} 杯，补按退出经营 {self.escape_retries}/{MAX_ESCAPE_ATTEMPTS}'}
+                return {'page': 'transition'}
+            self._escape_confirm = 0
+            self._escape_epoch = None
             return {'page': 'transition'}
         if self.ending in ('pause', 'confirm'):
             if coffee_reward.error_dialog(frame):
@@ -256,7 +359,22 @@ class IdlePlayer(Player):
             # 速清只刷固定 20 行程奖励的「理论与实践」，不能沿用列表里别的已选关卡。
             wanted = coffee_business.business(
                 frame, task, lambda key, *args: hit('coffee_' + key, *args), coffee_business.DAILY)
-            if wanted.get('page') in ('list', 'select', 'stuck'):
+            locked_why = '未确认「理论与实践」已解锁'
+            last_locked = (
+                (wanted.get('page') == 'transition' and wanted.get('why') == locked_why)
+                or (wanted.get('page') == 'stuck' and wanted.get('label') == locked_why)
+            )
+            if last_locked:
+                # 父类 super().step() 每次看到列表会重置自身 blocked；独立计时确保淡入等待不被重置，也不因闪烁无限延期。
+                if self._last_locked_since is None:
+                    self._last_locked_since = seen
+                if seen - self._last_locked_since >= LAST_STAGE_WAIT_SECONDS:
+                    state = {'page': 'stuck', 'label': locked_why}
+                else:
+                    state = {'page': 'transition'}
+                page = state['page']
+            elif wanted.get('page') in ('list', 'select', 'stuck'):
+                # 单帧亮起不重置计时，只有真正进入下一步（after_click / 进入制作页）才重置。
                 state = wanted
                 page = state['page']
             elif (wanted.get('page') == 'transition' or page == 'select'
@@ -266,6 +384,7 @@ class IdlePlayer(Player):
         if page in ('unknown', 'transition') and self.cup_step == 'beans':
             self.cup_step = 'transition'
         if page in ('beans', 'extras', 'brew', 'foam'):
+            self._last_locked_since = None
             cards = state.get('cards')
             if self._next_key_page and self._next_key_page[0] != page:
                 self._next_key_page = None
@@ -311,6 +430,7 @@ class IdlePlayer(Player):
         elif page == 'result':
             # 正常结束或结算后重开都由通用流程处理；不要把它算成下一杯。
             self.cup_step = None
+            self._last_locked_since = None
         if page in ('beans', 'extras', 'brew', 'foam', 'result') and page != getattr(self, '_reported_page', None):
             self._reported_page = page
             if callable(getattr(task, 'info_set', None)):

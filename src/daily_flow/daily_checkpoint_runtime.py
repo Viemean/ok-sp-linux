@@ -27,11 +27,7 @@ from src.daily_flow.daily_resume import (
     compute_config_digest,
     from_daily_report,
 )
-from src.daily_flow.journal import (
-    ActionJournal,
-    DEFAULT_PENDING_PATH,
-    LEGACY_ESTATE_PENDING_PATH,
-)
+from src.daily_flow.journal import ActionJournal
 from src.daily_flow import roam_topup
 from src.daily_flow.report import DailyReport
 from src.daily_flow.resume_budget import (
@@ -56,7 +52,7 @@ SPENDING_DIGEST_OPTION_KEYS = (
 
 # 已选追加玩法中影响消费、领奖、印章与倍率的按模块白名单键（未勾选玩法的设置不纳入本轮摘要）
 EXTRA_SPENDING_KEYS_BY_MODULE: dict[str, tuple[str, ...]] = {
-    'extra_hotel': ('刷取次数', '自动领取宝箱奖励', '领奖倍率', '四层速刷', '自动点会员特权'),
+    'extra_hotel': ('刷取次数', '自动领取宝箱奖励', '领奖倍率', '精力不足双倍时改领单倍', '四层速刷', '自动点会员特权'),
     'extra_coffee': ('领取次数',),
     'extra_idle': ('消耗模式', '部分领取次数'),
     'extra_vine': ('领取次数',),
@@ -335,11 +331,6 @@ def _snapshot_report(report: DailyReport, extra_modules: Iterable[ModuleResult] 
         elif status is ModuleStatus.COMPLETED and mod.actions > 0 and mod.verified_actions <= 0:
             status = ModuleStatus.UNCONFIRMED
         sanitized.append(replace(mod, status=status, note=''))
-    safe_locks = {}
-    for name in (report.locks or {}):
-        base = Path(str(name)).name
-        if base and base not in ('.', '..'):
-            safe_locks[base] = ''
     return DailyReport(
         run_id=report.run_id,
         started_at=report.started_at,
@@ -353,7 +344,6 @@ def _snapshot_report(report: DailyReport, extra_modules: Iterable[ModuleResult] 
         pending=report.pending,
         initial_locks=report.initial_locks,
         notes=[],
-        locks=safe_locks,
     )
 
 
@@ -378,7 +368,6 @@ def _checkpoint_signature(cp: DailyCheckpoint) -> tuple:
         cp.order,
         items,
         budget,
-        cp.pending_lock_files,
         cp.stop_reason,
     )
 
@@ -591,14 +580,7 @@ def create_recorder_for_task(
     def _resolve_journal() -> ActionJournal | None:
         if journal is not None:
             return journal
-        attached = getattr(task, 'checkpoint_journal', None)
-        if attached is not None:
-            return attached
-        folder = active_store.path.parent
-        return ActionJournal(
-            folder / DEFAULT_PENDING_PATH.name,
-            legacy_path=folder / LEGACY_ESTATE_PENDING_PATH.name,
-        )
+        return getattr(task, 'checkpoint_journal', None)
 
     def _extra_modules():
         yield from getattr(task, '_build_skips', ())

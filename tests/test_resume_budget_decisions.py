@@ -30,13 +30,14 @@ class ResumeBudgetDecisions(unittest.TestCase):
         model = inspect_resume(self.store, **args)
         self.assertEqual(model.runnable_titles, tuple(
             item.title for item in self.cp.items if item.module_id in expected))
-        for mode in ('resume', 'new_round'):
-            with self.subTest(mode=mode):
-                plan = resume.decide_resume(self.cp, mode=mode, **args)
-                self.assertEqual(plan.runnable_module_ids, expected)
-                self.assertEqual(plan.budget, model.effective_budget)
-                self.assertEqual(plan.budget.energy_used, 60)
-                self.assertEqual(plan.budget.idle_trip_used, 20)
+        plan = resume.decide_resume(self.cp, mode='resume', **args)
+        self.assertEqual(plan.runnable_module_ids, expected)
+        self.assertEqual(plan.budget, model.effective_budget)
+        self.assertEqual(plan.budget.energy_used, 60)
+        self.assertEqual(plan.budget.idle_trip_used, 20)
+        # 重新开始和前次快照无关，仍按当前预算与授权判断。
+        fresh = resume.decide_resume(self.cp, mode='new_round', **args)
+        self.assertEqual(fresh, resume.decide_resume(None, mode='new_round', **args))
         self.assertEqual(self.store.path.read_bytes(), before)
         return model
 
@@ -88,23 +89,6 @@ class ResumeBudgetDecisions(unittest.TestCase):
             self.assertFalse(model.can_execute_spending)
             self.assertEqual(model.reason_code, 'config_changed')
             self.assertNotIn('已用 20，剩余 20', format_resume_html(model))
-
-    def test_unreadable_live_records_block_even_free_tasks(self):
-        class Unreadable:
-            def __iter__(self):
-                raise OSError('unreadable')
-
-        model = inspect_resume(self.store, **self.keys, current_budget=self.used,
-                               live_pending_records=Unreadable())
-        self.assertFalse(model.can_resume)
-        self.assertFalse(model.runnable_titles)
-        self.assertIn('待核验记录无法读取', format_resume_html(model))
-        for mode in ('resume', 'new_round'):
-            plan = resume.decide_resume(self.cp, mode=mode, **self.keys, current_budget=self.used,
-                                        live_pending_records=Unreadable())
-            self.assertFalse(plan.allowed)
-            self.assertEqual(plan.reason_code, 'pending_unverified')
-            self.assertFalse(plan.runnable_module_ids)
 
     def test_gift_requires_budget_evidence_unless_explicitly_free(self):
         args = dict(self.keys, current_order=('gift', 'mail'), live_pending_records=())
@@ -160,14 +144,15 @@ class ResumeBudgetDecisions(unittest.TestCase):
             if chest is not None:
                 hotel['自动领取宝箱奖励'] = chest
             order, digest = plan_order_and_digest(config, extra_configs={'extra_hotel': hotel})
+            self.assertEqual(order, ('mail', 'extra_hotel', 'gift'))
             cp = resume.from_daily_report(DailyReport.create(), order, cycle_key='day',
                                           account_digest='account_hash', config_digest=digest)
             self.store.save(cp)
             args = dict(self.keys, current_order=order, current_config_digest=digest,
                         current_config=config, live_pending_records=(), free_override_modules=free)
             with self.subTest(buy=buy, chest=chest, free=free):
-                expected = ('mail', *free)
-                blocked = tuple(key for key in ('gift', 'extra_hotel') if key not in free)
+                expected = tuple(key for key in order if key == 'mail' or key in free)
+                blocked = tuple(key for key in ('extra_hotel', 'gift') if key not in free)
                 model = inspect_resume(self.store, **args)
                 self.assertEqual(model.runnable_titles, tuple(i.title for i in cp.items if i.module_id in expected))
                 self.assertFalse(model.can_execute_spending)
@@ -184,6 +169,10 @@ class ResumeBudgetDecisions(unittest.TestCase):
                     free_override_modules=('gift', 'extra_hotel'))
         for mode in ('resume', 'new_round'):
             plan = resume.decide_resume(cp, mode=mode, **args)
+            if mode == 'new_round':
+                self.assertEqual(plan.runnable_module_ids, order)
+                self.assertFalse(plan.blocked_pending_modules)
+                continue
             self.assertEqual(plan.blocked_pending_modules, ('gift', 'extra_hotel'))
             self.assertEqual(plan.runnable_module_ids, ('mail',))
 
@@ -202,6 +191,9 @@ class ResumeBudgetDecisions(unittest.TestCase):
         for mode in ('resume', 'new_round'):
             plan = resume.decide_resume(self.cp, mode=mode, **self.keys, current_budget=self.used,
                                         live_pending_records=iter(['training']))
+            if mode == 'new_round':
+                self.assertFalse(plan.blocked_pending_modules or plan.budget.locked)
+                continue
             self.assertEqual(plan.blocked_pending_modules, ('training', 'extra_hotel'))
             self.assertTrue(plan.budget.locked)
             self.assertEqual(plan.runnable_module_ids, ('mail',))

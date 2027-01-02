@@ -79,7 +79,7 @@ def first_screen():
         'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '刷到空闲行程用完', '通关后进入下一关'],
         'VineTask': ['领取次数', '刷到空闲行程用完', '两倍速出牌'],
-        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
+        'HotelTask': ['自动领取宝箱奖励', '刷取次数', hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
         'GatherTask': ['操作方式'],
         'HerdTask': ['刷哪种材料', '打几处就停', '录一条去聚集区的路', '总超时（秒）'],
         'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP],
@@ -199,7 +199,9 @@ class LayoutTests(unittest.TestCase):
             dodge = hotel_fight.DODGE if name == 'HotelTask' else combat.OPTIONAL['dodge']
             for key in (combat.ATTACK, combat.OPTIONAL['parry'], dodge, '大招 Q', '技能 E'):
                 self.assertIs(config[key], True, (name, key))
+            self.assertIs(config.get(combat.FINISH, False), name != 'HotelTask', name)
             self.assertIs(config[combat.LOCK_ONCE], False)
+            self.assertIs(config.get(prefs.RESTORE, False), False)
             self.assertIs(config.get(combat.SINGLE, False), name == 'CombatTask')
         training = make('TrainingTask').default_config
         self.assertEqual((training[tr.RUNS], training[tr.BUDGET], training['启用历练队列']), (1, 0, False))
@@ -216,6 +218,8 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual((config[vine.RETRY_OPTION], config['当前关为末关'], config['末关额外次数']), (3, False, 0))
         hotel = make('HotelTask').default_config
         self.assertEqual((hotel['旅馆自动选人'], hotel['旅馆智能选卡']), (True, True))
+        self.assertEqual((hotel['自动领取宝箱奖励'], hotel['领奖倍率'], hotel['精力不足双倍时改领单倍']),
+                         (False, '单倍领取', True))
 
     def test_arrange_rejects_unclassified_or_duplicated_keys(self):
         def task():
@@ -336,16 +340,17 @@ class SavedConfigTests(unittest.TestCase):
         self.assertEqual(task.config_type['支援技顺序'], {
             'type': 'drop_down', 'options': ['轮流', '2 号优先', '3 号优先', '4 号优先']})
         effective = prefs.effective(task)
-        for key, value in {combat.ATTACK: False, hotel_fight.DODGE: False, '大招 Q': True, '技能 E': True,
+        for key, value in {combat.ATTACK: False, hotel_fight.DODGE: True, '大招 Q': True, '技能 E': True,
                            '自动放支援技': True, '支援技顺序': '轮流'}.items():
             self.assertEqual(effective[key], value)
+        self.assertNotIn(combat.FINISH, effective)
         saved = {'自动放支援技': False, '支援技顺序': '4 号优先', '旅馆自动选人': False}
         self.write('HotelTask', saved)
         config = self.load('HotelTask').config
         self.assertEqual({k: config[k] for k in saved}, saved)
 
     def test_shared_combat_precedes_old_task_settings_and_persists_after_restart(self):
-        updated = dict.fromkeys((prefs.SKILL, prefs.ULTIMATE, prefs.SINGLE), False)
+        updated = dict.fromkeys((prefs.SKILL, prefs.ULTIMATE, prefs.SINGLE, prefs.FINISH), False)
         self.write('CombatTask', updated)
         self.write('TrainingTask', {prefs.PARRY: False, prefs.SKILL: False, tr.ALLOW: False})
         self.write('HotelTask', {hotel_fight.DODGE: False})
@@ -356,24 +361,213 @@ class SavedConfigTests(unittest.TestCase):
         training.load_config()
         self.assertIs(training.shared_preferences, daily.shared_preferences)
         for task in (daily, training):
-            self.assertFalse(prefs.effective(task)[prefs.PARRY])
-            self.assertFalse(prefs.effective(task)[prefs.DODGE])
+            self.assertTrue(prefs.effective(task)[prefs.PARRY])
+            self.assertTrue(prefs.effective(task)[prefs.DODGE])
+            self.assertTrue(prefs.effective(task)[prefs.FINISH])
             self.assertTrue(prefs.effective(task)[prefs.SKILL])
             self.assertTrue(prefs.effective(task)[prefs.ULTIMATE])
             self.assertFalse(task.config[tr.ALLOW])
-        daily.shared_preferences[prefs.PARRY] = True
+        daily.shared_preferences[prefs.PARRY] = False
         for key in updated:
             daily.shared_preferences[key] = False
-        self.assertTrue(prefs.effective(training)[prefs.PARRY])
+        self.assertFalse(prefs.effective(training)[prefs.PARRY])
         self.assertFalse(prefs.effective(training)[prefs.SKILL])
-        self.write('TrainingTask', {prefs.PARRY: False, prefs.SKILL: True, tr.ALLOW: False})
+        self.write('TrainingTask', {prefs.PARRY: True, prefs.SKILL: True, tr.ALLOW: False})
         restored = self.load('TrainingTask')
-        self.assertTrue(prefs.effective(restored)[prefs.PARRY])
+        self.assertFalse(prefs.effective(restored)[prefs.PARRY])
         self.assertEqual({k: restored.shared_preferences[k] for k in updated}, updated)
         self.assertFalse(prefs.effective(restored)[prefs.SKILL])
         disk = json.loads(self.path('TrainingTask').read_text(encoding='utf-8'))
         self.assertTrue(disk.keys().isdisjoint(prefs.DEFAULTS))
         self.assertFalse(disk[tr.ALLOW])
+
+    def test_fresh_install_enables_defense_and_finish_without_affecting_hotel(self):
+        task = make('CombatTask')
+        with patch.object(task, 'log_info') as log:
+            task.load_config()
+        log.assert_not_called()
+        for key in (prefs.PARRY, prefs.DODGE, prefs.FINISH, prefs.ATTACK, prefs.SKILL, prefs.ULTIMATE, prefs.SINGLE):
+            self.assertIs(task.shared_preferences[key], True, key)
+        for key in (prefs.LOCK_ONCE, prefs.RESTORE):
+            self.assertIs(task.shared_preferences[key], False, key)
+        disk = json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))
+        self.assertIs(disk[prefs.DEFENSE_CHECKED], True)
+        hotel = self.load('HotelTask')
+        self.assertNotIn(prefs.FINISH, prefs.effective(hotel))
+        self.assertIs(hotel_fight.RoomPlayer().options(hotel)[combat.FINISH], False)
+        self.assertIs(prefs.effective(hotel)[prefs.PARRY], True)
+        self.assertIs(prefs.effective(hotel)[prefs.HOTEL_DODGE], True)
+
+    def test_legacy_upgrade_requires_all_tasks_off_to_keep_defense_off(self):
+        from ok.util.config import Config
+        # 单个任务关过格挡和闪避，不影响全局；处决按新默认开启。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            self.write('CombatTask', {prefs.PARRY: False, prefs.DODGE: False, prefs.FINISH: False})
+            self.write('DailyUnifiedTask', {prefs.PARRY: True, prefs.DODGE: True, prefs.FINISH: False})
+            task = make('CombatTask')
+            with patch.object(task, 'log_info') as log:
+                task.load_config()
+            self.assertTrue(prefs.effective(task)[prefs.PARRY])
+            self.assertTrue(prefs.effective(task)[prefs.DODGE])
+            self.assertTrue(prefs.effective(task)[prefs.FINISH])
+            log.assert_called_once()
+            self.assertIn('红圈 F 追击', log.call_args.args[0])
+            self.assertIn('格挡和闪避仅在所有适用任务都已关闭时沿用关闭', log.call_args.args[0])
+        # 所有适用任务都明确关过格挡和闪避，才沿用关闭，且重启后保持关闭；处决仍按新默认开启。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            for name in prefs.TASKS:
+                dodge_key = prefs.HOTEL_DODGE if name == 'HotelTask' else (
+                    OLD_DODGE if name == 'CombatTask' else prefs.DODGE)
+                row = {prefs.PARRY: False, dodge_key: False}
+                if name != 'HotelTask':
+                    row[prefs.FINISH] = False
+                self.write(name, row)
+            first = self.load('DailyUnifiedTask')
+            self.assertIs(first.shared_preferences[prefs.PARRY], False)
+            self.assertIs(first.shared_preferences[prefs.DODGE], False)
+            self.assertIs(first.shared_preferences[prefs.FINISH], True)
+            restarted = self.load('CombatTask')
+            self.assertIs(restarted.shared_preferences[prefs.PARRY], False)
+            self.assertIs(restarted.shared_preferences[prefs.DODGE], False)
+            self.assertIs(restarted.shared_preferences[prefs.FINISH], True)
+
+    def test_issue_904_migrated_config_repairs_once_and_keeps_later_turn_off(self):
+        from ok.util.config import Config
+        from src.tasks.HotelTask import HotelTask
+        migrated_904 = {
+            prefs.ATTACK: False, prefs.PARRY: False, prefs.DODGE: False,
+            prefs.ULTIMATE: True, prefs.SKILL: False, prefs.FINISH: False,
+            prefs.LOCK_ONCE: True, prefs.SINGLE: False, prefs.RESTORE: True,
+        }
+        self.write(settings().COMBAT_SECTION, migrated_904)
+        first = make('DailyUnifiedTask')
+        with patch.object(first, 'log_info') as log:
+            first.load_config()
+        for key in (prefs.PARRY, prefs.DODGE, prefs.FINISH):
+            self.assertIs(first.shared_preferences[key], True, key)
+        for key in (prefs.ATTACK, prefs.ULTIMATE, prefs.SKILL, prefs.LOCK_ONCE, prefs.SINGLE, prefs.RESTORE):
+            self.assertIs(first.shared_preferences[key], migrated_904[key], key)
+        log.assert_called_once()
+        message = log.call_args.args[0]
+        for word in ('右键格挡', 'Shift 闪避', '红圈 F 追击', '高级设置 → 战斗'):
+            self.assertIn(word, message)
+        disk = json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))
+        self.assertIs(disk[prefs.DEFENSE_CHECKED], True)
+        # 同一次启动内加载旅馆不再重复修正，且旅馆仍不使用处决。
+        hotel = HotelTask(executor=first.executor, app=None)
+        with patch.object(hotel, 'log_info') as hotel_log:
+            hotel.load_config()
+        hotel_log.assert_not_called()
+        self.assertNotIn(prefs.FINISH, prefs.effective(hotel))
+        self.assertIs(hotel_fight.RoomPlayer().options(hotel)[combat.FINISH], False)
+        # 修正后玩家自己关掉三项，OK 保存时保留标记键，重启后不再重新打开。
+        for key in (prefs.PARRY, prefs.DODGE, prefs.FINISH):
+            first.shared_preferences[key] = False
+        saved_after = json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))
+        self.assertIs(saved_after[prefs.DEFENSE_CHECKED], True)
+        for key in (prefs.PARRY, prefs.DODGE, prefs.FINISH):
+            self.assertIs(saved_after[key], False, key)
+        restarted = make('CombatTask')
+        with patch.object(restarted, 'log_info') as restart_log:
+            restarted.load_config()
+        restart_log.assert_not_called()
+        for key in (prefs.PARRY, prefs.DODGE, prefs.FINISH):
+            self.assertIs(restarted.shared_preferences[key], False, key)
+        # 若 #904 文件原本三项已全开，仅静默补写标记，不打印误导日志。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            self.write(settings().COMBAT_SECTION, {**prefs.DEFAULTS})
+            already_on = make('CombatTask')
+            with patch.object(already_on, 'log_info') as silent_log:
+                already_on.load_config()
+            silent_log.assert_not_called()
+            self.assertIs(json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))[prefs.DEFENSE_CHECKED], True)
+            already_on.shared_preferences[prefs.PARRY] = False
+            self.assertIs(self.load('CombatTask').shared_preferences[prefs.PARRY], False)
+
+    def test_incomplete_combat_config_never_forces_defense_on(self):
+        from ok.util.config import Config
+        # 1. 残缺且无标记，格挡/处决明确为 False：保留原选择、补齐缺键并写标记，重启后不变。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            self.write('CombatTask', {prefs.PARRY: True, prefs.DODGE: True})
+            self.write(settings().COMBAT_SECTION, {prefs.PARRY: False, prefs.FINISH: False})
+            task = make('CombatTask')
+            with patch.object(task, 'log_info') as log:
+                task.load_config()
+            log.assert_not_called()
+            self.assertIs(task.shared_preferences[prefs.PARRY], False)
+            self.assertIs(task.shared_preferences[prefs.FINISH], False)
+            self.assertIs(task.shared_preferences[prefs.DODGE], True)
+            self.assertIs(task.shared_preferences[prefs.ATTACK], True)
+            disk = json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))
+            self.assertIs(disk[prefs.DEFENSE_CHECKED], True)
+            restarted = self.load('CombatTask')
+            self.assertIs(restarted.shared_preferences[prefs.PARRY], False)
+            self.assertIs(restarted.shared_preferences[prefs.FINISH], False)
+        # 2. 残缺且无标记，缺格挡，但所有旧任务都明确关过格挡：按 migrate() 保持 False。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            for name in prefs.TASKS:
+                self.write(name, {prefs.PARRY: False})
+            self.write(settings().COMBAT_SECTION, {prefs.SKILL: False})
+            task = make('CombatTask')
+            with patch.object(task, 'log_info') as log:
+                task.load_config()
+            log.assert_not_called()
+            self.assertIs(task.shared_preferences[prefs.PARRY], False)
+            self.assertIs(task.shared_preferences[prefs.SKILL], False)
+            self.assertIs(task.shared_preferences[prefs.DODGE], True)
+            self.assertIs(task.shared_preferences[prefs.FINISH], True)
+            disk = json.loads(self.path(settings().COMBAT_SECTION).read_text(encoding='utf-8'))
+            self.assertIs(disk[prefs.DEFENSE_CHECKED], True)
+            self.assertIs(self.load('CombatTask').shared_preferences[prefs.PARRY], False)
+        # 3. 已有标记但缺键：补齐缺键，绝不重新打开玩家关掉的项。
+        with TemporaryDirectory() as folder, patch.object(Config, 'config_folder', folder), \
+                patch.object(self, 'folder', folder):
+            self.write(settings().COMBAT_SECTION, {
+                prefs.PARRY: False, prefs.DODGE: False, prefs.FINISH: False, prefs.DEFENSE_CHECKED: True,
+            })
+            task = make('CombatTask')
+            with patch.object(task, 'log_info') as log:
+                task.load_config()
+            log.assert_not_called()
+            for key in prefs.DEFENSE_KEYS:
+                self.assertIs(task.shared_preferences[key], False, key)
+            self.assertIs(task.shared_preferences[prefs.ATTACK], True)
+            self.assertIs(task.shared_preferences[prefs.RESTORE], False)
+            restarted = self.load('CombatTask')
+            for key in prefs.DEFENSE_KEYS:
+                self.assertIs(restarted.shared_preferences[key], False, key)
+
+    def test_corrupted_combat_config_keeps_original_file_and_write_error_does_not_log(self):
+        path = self.path(settings().COMBAT_SECTION)
+        for bad in ('{', '[1, 2]', '123'):
+            with self.subTest(bad=bad):
+                path.write_text(bad, encoding='utf-8')
+                before = path.read_bytes()
+                task = make('CombatTask')
+                with patch.object(task, 'log_info') as log, \
+                        self.assertRaisesRegex(ValueError, '自动战斗设置读取失败，已保留原文件'):
+                    task.load_config()
+                self.assertEqual(path.read_bytes(), before)
+                log.assert_not_called()
+        # 写入阶段异常：原文件不受损、不记录修正日志；恢复后可正常完成一次性修正。
+        self.write(settings().COMBAT_SECTION, {**prefs.DEFAULTS, prefs.PARRY: False, prefs.DODGE: False, prefs.FINISH: False})
+        before = path.read_bytes()
+        task = make('CombatTask')
+        with patch('os.replace', side_effect=PermissionError), patch.object(task, 'log_info') as log:
+            with self.assertRaises(PermissionError):
+                task.load_config()
+        self.assertEqual(path.read_bytes(), before)
+        log.assert_not_called()
+        recovered = make('CombatTask')
+        with patch.object(recovered, 'log_info') as log:
+            recovered.load_config()
+        log.assert_called_once()
+        self.assertTrue(all(recovered.shared_preferences[k] for k in prefs.DEFENSE_KEYS))
 
     def test_blocked_weekly_plan_stays_unapproved_after_restart(self):
         from src.daily_flow import consumption_plan as cp
@@ -544,12 +738,47 @@ class SavedConfigTests(unittest.TestCase):
                 for config in (self.load('HotelTask').config, self.load('HotelTask').config):
                     self.assertEqual({k: config[k] for k in expected}, expected)
 
+    def test_hotel_weekly_runs_keep_the_saved_chest_count(self):
+        def finish(task, native, lease, journal, receipt):
+            self.assertFalse(receipt.until_empty)
+            receipt.left = True
+            receipt.won.add((12, 12))
+            receipt.skipped.update(receipt.won)
+            return '已点击退房结算页退出，未操作奖励或重新挑战。'
+
+        for saved, rounds in ((3, 3), (0, 1)):
+            with self.subTest(saved=saved):
+                self.write('HotelTask', {'自动领取宝箱奖励': True, '刷取次数': saved})
+                task = self.load('HotelTask')
+                task.config['自动领取宝箱奖励'] = False
+                with patch('src.tasks.HotelTask.run_hotel', side_effect=finish) as play, \
+                        patch.object(task, 'sleep'), patch.object(task, 'info_set') as info:
+                    task.run_flow(None, None, None)
+                self.assertEqual(play.call_count, rounds)
+                info.assert_called_with('旅馆轮次', f'{rounds}/{rounds}')
+                self.assertEqual(task.config['刷取次数'], saved)
+                stored = json.loads(self.path('HotelTask').read_text(encoding='utf-8'))
+                self.assertIs(stored['自动领取宝箱奖励'], False)
+                self.assertEqual(stored['刷取次数'], saved)
+
     def test_hotel_free_rewards_default_on_and_keep_saved_off(self):
         key = '领取旅馆免费奖励'
         self.write('HotelTask', {'刷取次数': 2})
         task = self.load('HotelTask')
         self.assertIs(task.config[key], True)
         self.assertIn(key, task.advanced_keys)
+        task.config[key] = False
+        self.assertIs(self.load('HotelTask').config[key], False)
+
+    def test_hotel_single_fallback_default_on_keeps_saved_off_and_never_turns_claiming_on(self):
+        key = '精力不足双倍时改领单倍'
+        for claim, multiple in ((True, '双倍领取'), (False, '双倍领取'), (False, '单倍领取')):
+            self.write('HotelTask', {'自动领取宝箱奖励': claim, '领奖倍率': multiple})      # 升级前存的设置没有这一项
+            task = self.load('HotelTask')
+            self.assertIs(task.config[key], True)
+            self.assertIn(key, task.advanced_keys)
+            self.assertEqual((task.config['自动领取宝箱奖励'], task.config['领奖倍率'], task.will_claim),
+                             (claim, multiple, claim))
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
 
@@ -739,7 +968,8 @@ class SavedConfigTests(unittest.TestCase):
         config = task.config
         self.assertIs(config.get(AUTO), True)
         self.assertEqual((config[tr.BUDGET], config[tr.ALLOW], config[tr.RESERVE]), (90, True, 30))
-        self.assertFalse(prefs.effective(task)[prefs.PARRY])
+        self.assertTrue(prefs.effective(task)[prefs.PARRY])
+        self.assertTrue(prefs.effective(task)[prefs.FINISH])
         for key in ('侦探行令', '邮件'):
             self.assertIs(config[key], False, key)  # 用户已关的开关保持关闭
         self.assertIs(prefs.effective(task)[prefs.DODGE], True)  # 缺失字段补新默认
@@ -778,7 +1008,10 @@ class SavedConfigTests(unittest.TestCase):
             for saved in (False, True):
                 with self.subTest(task=name, saved=saved), TemporaryDirectory() as folder, \
                         patch.object(Config, 'config_folder', folder), patch.object(self, 'folder', folder):
-                    self.write(name, {OLD_DODGE: saved, prefs.PARRY: False, prefs.ATTACK: False})
+                    # 所有适用任务都使用旧键关闭时沿用关闭，单任务关闭不再波及全局。
+                    for other in prefs.TASKS:
+                        key = prefs.HOTEL_DODGE if other == 'HotelTask' else OLD_DODGE
+                        self.write(other, {key: saved, prefs.PARRY: False, prefs.ATTACK: False})
                     config = prefs.effective(self.load(name))
                     self.assertIs(config[prefs.DODGE], saved)
                     self.assertIs(config[prefs.PARRY], False)
@@ -861,6 +1094,34 @@ class OffscreenFormTests(unittest.TestCase):
                 form.update_config()
                 self.assertEqual(self.visible(form), shown)
                 self.assertTrue(row.title_label.text().endswith('▸'))
+
+    def test_hotel_modes_keep_saved_values_and_write_booleans(self):
+        key = '自动领取宝箱奖励'
+        for claim, count in ((False, 3), (True, 0)):
+            saved = {key: claim, '刷取次数': count, '领奖倍率': '双倍领取'}
+            task, form = self.form('HotelTask', saved)
+            field = form.config_widget_by_key[key]
+            self.assertEqual(field.title_label.text(), '旅馆模式')
+            self.assertEqual(field.combo_box.currentIndex(), int(claim))
+            self.assertIs(task.will_claim, claim)
+            self.assertEqual('领奖倍率' in self.visible(form), claim)
+            self.assertIn('刷取次数', self.visible(form))
+            runs = form.config_widget_by_key['刷取次数'].spin_box
+            self.assertEqual(runs.value(), count)
+            field.combo_box.setCurrentIndex(int(not claim))
+            self.assertEqual('领奖倍率' in self.visible(form), not claim)
+            self.assertIn('刷取次数', self.visible(form))
+            self.assertEqual(runs.value(), count)
+            self.assertIs(task.config[key], not claim)
+            stored = json.loads(Path(self.folder, 'HotelTask.json').read_text(encoding='utf-8'))
+            self.assertIs(stored[key], not claim)
+            self.assertEqual(stored['刷取次数'], count)
+            field.combo_box.setCurrentIndex(int(claim))
+            stored = json.loads(Path(self.folder, 'HotelTask.json').read_text(encoding='utf-8'))
+            self.assertIs(stored[key], claim)
+            self.assertEqual({k: stored[k] for k in saved}, saved)
+            runs.setValue(2)
+            self.assertEqual(task.config['刷取次数'], 2)
 
     def test_hotel_lead_on_first_screen(self):
         task, form = self.form('HotelTask', {'旅馆自动选人': False})
@@ -969,6 +1230,17 @@ class OffscreenFormTests(unittest.TestCase):
                                      tr.energy_refill.LIMIT, ADVANCED])
         self.assertEqual((task.config[GOAL], task.config[ONLY]), (True, False))
         self.assertNotIn(combat.ATTACK, shown)
+
+    def test_combat_checked_marker_is_hidden_in_native_config_form(self):
+        from ok.ui.qt.tasks.config_form import ConfigForm
+        task = make('CombatTask')
+        task.load_config()
+        option = task.executor.global_config.config_options[settings().COMBAT_SECTION]
+        form = ConfigForm(None, task.shared_preferences, option.default_config,
+                          option.config_description, option.config_type)
+        self.addCleanup(form.deleteLater)
+        self.assertNotIn(prefs.DEFENSE_CHECKED, form.config_widget_by_key)
+        self.assertEqual(set(form.config_widget_by_key), set(prefs.DEFAULTS))
 
 
 if __name__ == '__main__':

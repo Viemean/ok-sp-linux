@@ -32,6 +32,8 @@ try:
         'q': _ecodes.KEY_Q,
         'f': _ecodes.KEY_F,
         'esc': _ecodes.KEY_ESC,
+        'tab': _ecodes.KEY_TAB,
+        'enter': _ecodes.KEY_ENTER,
         'space': _ecodes.KEY_SPACE,
         'shift': _ecodes.KEY_LEFTSHIFT,
         'rshift': _ecodes.KEY_RIGHTSHIFT,

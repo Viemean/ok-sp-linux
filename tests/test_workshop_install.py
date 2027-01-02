@@ -311,6 +311,10 @@ class PageCase(Local):
         self.enterContext(patch('ok.core.script_packager.scan_import_folders', return_value=[]))
         self.enterContext(patch('ok.core.plugin_staging.pending_plugin_changes', return_value={}))
         self.enterContext(patch.object(axis, 'Store', return_value=self.store))
+        # 后台检查在测试里当场做完。
+        pool = Mock()
+        pool.start = lambda job: job.run()
+        self.enterContext(patch.object(workshop_page, '_cover_pool', return_value=pool))
         self.manager = Mock(_busy=False)
         self.window = SimpleNamespace(plugin_tab=self.manager, add_page=Mock(), switch_to=Mock())
         Preview(None)._add_axis_page(self.window)
@@ -367,13 +371,17 @@ class Pages(PageCase):
         self.finish()
         sheet = self.shop.gallery.sheet
         self.assertIn('循环第 6 步', sheet.preview_content.cells[-1].accessibleName())
-        self.assertEqual(sheet.action.accessibleName(), '安装到打轴')
+        self.assertEqual(sheet.action.accessibleName(), '安装并选用')
         self.assertEqual(self.store.names(), ['常用队'])
-        self.press(sheet.action, Qt.Key_Return)
+        self.press(sheet.save_only, Qt.Key_Space)
         self.finish()
         self.assertIn('已安装', sheet.note.text())
-        self.assertEqual(sheet.action.accessibleName(), '前往打轴')
-        self.press(sheet.action, Qt.Key_Space)
+        self.assertEqual(self.store.using(), '常用队')
+        # 只装了副本，下一步是选用。列表也看得出装过。
+        self.assertEqual(sheet.action.accessibleName(), '选用')
+        self.assertTrue(sheet.save_only.isHidden())
+        self.assertEqual(self.shop.action(self.item)[0], '已安装')
+        self.shop.action(self.item)[1]()
         self.window.switch_to.assert_called_once_with(self.tab)
         self.tab.show()
         self.app.processEvents()
@@ -410,7 +418,7 @@ class Pages(PageCase):
         positions = [w.mapTo(body, w.rect().topLeft()).y() for w in
                      (sheet.banner, sheet.buttons['follow'], author, sheet.preview_content, sheet.more)]
         self.assertEqual(positions, sorted(positions))
-        self.assertEqual(sheet.install_notice.text(), wa.INSTALL_NOTICE)
+        self.assertEqual(sheet.install_notice.text(), wa.USE_NOTICE)
         self.assertIs(sheet.install_notice.parentWidget(), sheet.action.parentWidget())
         self.assertFalse(sheet.scroll.isAncestorOf(sheet.install_notice))
         self.assertEqual(sheet.scroll.verticalScrollBar().value(), 0)
@@ -490,6 +498,30 @@ class Pages(PageCase):
         self.assertGreater(sheet.scroll.verticalScrollBar().value(), 0)
         view = sheet.scroll.viewport()
         self.assertTrue(view.rect().contains(cells[-1].mapTo(view, cells[-1].rect().bottomRight())))
+
+    def test_preview_repaints_only_exposed_steps_and_keeps_wrapped_links(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtWidgets import QScrollArea
+        from src import axis_cells
+        from src.look import axis_preview
+
+        found = axis.parse('队伍: 灰姑娘, 汀思黎\n' + '+灰姑娘 技能, 绝技?\n+汀思黎 技能, 闪避\n'*4)
+        scroll = QScrollArea()
+        self.addCleanup(scroll.deleteLater)
+        preview = axis_preview.build(found, scroll, found.name)
+        self.addCleanup(preview.deleteLater)
+        preview.resize(3*(axis_cells.TILE+axis_cells.GAP)+2*axis_cells.EDGE, 900)
+        preview.show()
+        self.app.processEvents()
+        board = preview.cells[0].parentWidget()
+        self.assertEqual(preview.cells[3].y(), axis_cells.TILE+axis_cells.GAP)
+        with patch.object(axis_cells, 'draw', wraps=axis_cells.draw) as draw:
+            board.grab(preview.cells[4].geometry())
+            self.assertEqual(draw.call_count, 1)
+        for cell, expected in ((preview.cells[0], {0, 3}), (preview.cells[3], {3, 6}), (preview.cells[-1], {21, 0})):
+            with patch.object(axis_cells, 'link', wraps=axis_cells.link) as link:
+                board.grab(QRect(0, cell.y(), board.width(), cell.height()))
+                self.assertEqual({call.args[3] for call in link.call_args_list}, expected)
 
     def test_short_share_fits_both_rows_and_original_still_shows_text(self):
         from ok.ui.qt.kit import Dialog
@@ -584,10 +616,65 @@ class Pages(PageCase):
         self.window.switch_to.assert_called_once_with(self.tab)
         page = self.tab.page()
         self.assertEqual(page.axis, AXIS)
-        self.assertEqual(page.active, '')
-        self.assertEqual(axis_local.selected(self.store), '')
-        page.use_button.click()
+        self.assertEqual(page.active, '测试队')
         self.assertEqual(axis_local.selected(self.store), '测试队')
+
+    def test_install_and_use_then_update_from_sheet(self):
+        from ok.ui.qt.kit import Dialog
+        self.store.save(replace(AXIS, name='常用队'))
+        self.store.use('常用队')
+        self.build(True)
+        page = self.tab.page()
+        self.shop.details(self.item)
+        self.finish()
+        sheet = self.shop.gallery.sheet
+        sheet.action.click()
+        self.finish()
+        self.assertEqual(self.store.using(), '测试队')
+        self.assertEqual((page.active, page.names.currentText()), ('测试队', '常用队'))
+        self.assertIn('打轴开关没有改动', sheet.note.text())
+        self.assertEqual(sheet.action.accessibleName(), '前往打轴')
+        sheet.dismiss()
+        self.publish(wa.export(AXIS), revision=42, version='2.0.0')
+        newer = cloud.parse(self.row)
+        self.shop.populate((newer,), '测试')
+        self.shop.checked_at = None
+        self.shop.check_library()
+        self.assertEqual(self.shop.action(newer)[0], '更新')
+        self.shop.details(newer)
+        self.finish()
+        sheet = self.shop.gallery.sheet
+        self.assertEqual(sheet.action.accessibleName(), '更新')
+        with patch.object(Dialog, 'exec', return_value=True):
+            sheet.action.click()
+        self.finish()
+        self.assertEqual(sheet.action.accessibleName(), '前往打轴')
+        self.assertEqual((self.store.using(), self.store.names()), ('测试队', ['常用队', '测试队']))
+
+    def test_new_version_installed_by_code_is_not_shown_as_withdrawn(self):
+        self.build(True)
+        self.shop.details(self.item)
+        self.finish()
+        self.shop.gallery.sheet.action.click()
+        self.finish()
+        self.assertIsNotNone(self.shop.checked_at)      # 存下的版本只有旧的一版
+        self.shop.gallery.sheet.dismiss()
+        self.publish(wa.export(AXIS), revision=42, version='2.0.0')
+        self.shop.details(cloud.parse(self.row))
+        self.finish()
+        self.shop.gallery.sheet.save_only.click()
+        self.finish()
+        self.assertFalse(next(e for e in self.shop.entries if e.row.version == '2.0.0').withdrawn)
+
+    def test_using_an_installed_copy_again_only_changes_the_choice(self):
+        self.store.save(replace(AXIS, name='常用队'))
+        self.store.use('常用队')
+        name, local_id = self.install()
+        rows = self.path.read_bytes()
+        data = records.download(self.client, self.item)
+        self.assertEqual(wa.install(data, self.client.origin, self.item, self.store, use=True), (name, local_id))
+        self.assertEqual(self.store.using(), name)
+        self.assertEqual(self.path.read_bytes(), rows)
 
     def test_invalid_schema_and_actions_never_use_plugin(self):
         from PySide6.QtWidgets import QLabel
@@ -640,14 +727,18 @@ class Pages(PageCase):
         page.create(AXIS)
         self.assertTrue(page.share_button.isEnabled())
         out = self.root / '投稿.json'
-        with (patch.object(Dialog, 'exec', return_value=False) as confirm,
+        def press(dialog):
+            dialog.choice = choice
+            return False
+        choice = 'cancel'
+        with (patch.object(Dialog, 'exec', press),
               patch.object(QFileDialog, 'getSaveFileName', return_value=('', '')) as choose,
               patch.object(QDesktopServices, 'openUrl', return_value=True) as browser,
               patch('ok.ui.qt.kit.show_toast') as tip, patch.dict(os.environ, {'OK_SP_WORKSHOP_URL': ''}),
-              patch.object(cloud.Client, '__init__', side_effect=AssertionError('打开投稿页不读取会话'))):
+              patch.object(cloud.Client, 'request', side_effect=AssertionError('导出不联网'))):
             page.share_button.click()
             choose.assert_not_called()
-            confirm.return_value = True
+            choice = 'export'
             page.share_button.click()
             choose.return_value = str(out), ''
             with patch.object(records, 'write', side_effect=OSError):
@@ -670,7 +761,7 @@ class Pages(PageCase):
         from src import axis_share
         out = self.root / '仅启动.json'
         opening = replace(AXIS, loop=())
-        with (patch.object(Dialog, 'exec', return_value=True),
+        with (patch.object(Dialog, 'exec', lambda dialog: setattr(dialog, 'choice', 'export')),
               patch.object(QFileDialog, 'getSaveFileName', return_value=(str(out), '')),
               patch.object(QDesktopServices, 'openUrl', return_value=False) as browser,
               patch('ok.ui.qt.kit.show_toast') as tip,

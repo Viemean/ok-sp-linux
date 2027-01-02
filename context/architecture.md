@@ -4,7 +4,7 @@
 
 ## 入口
 
-- `main.py` + `src/config.py`：OK（ok-script 3.0.26）应用入口与配置；`--tools` 进入本地工具，`--child-session` 打开可选的 Windows 子会话，可在同一窗口切换 WGC 与 ChildSession。
+- `main.py` + `src/config.py`：OK（ok-script 3.0.26）应用入口与配置；`--tools` 进入本地工具，Windows 普通窗口提供子会话页，可在同一窗口切换 WGC 与 ChildSession。
 - `src/child_session_runtime.py`：子会话适配器与驱动；`_install_switch_guards` 包装设备管理器的切换和 `do_start`，决定当前哪一方可以发送输入（状态说明见函数注释，用户说明见 `docs/child-session.md`）。
 - `src/start_queue.py`：常驻任务不算「另一个任务正在运行」：决定点「开始」时完整启动还是只排队，以及能否自动重连。它依赖 OK 私有的 `_do_start`，升级 ok-script 时由 `tests/test_start_queue.py` 提醒复核。
 - `src/child_start.py`：子会话里的游戏启动与启动后的自动进入；启动器命令只经 `StartRequest.send` 发送。从点「开始」到任务可以运行，F10 只由这里的 `F10Watch` 记录：每个环节先 `hold()`，前一环节再 `release()`，新增环节也要这样接上。`RunHandover` 接着记到任务第一次取得子会话输入驱动，任务结束时一定关闭。
@@ -28,8 +28,8 @@
 - `src/daily_flow/extras.py` 安排日常结束后追加的任务，复用各自的运行入口。设置和消费授权仍归对应任务。
 - `src/daily_flow/contracts.py` 是公共协议：`EvidenceLevel`（只有 `AUTO_EVIDENCE` 中的等级允许自动输入）、`ModuleStatus`、`DailyModule`、`ModuleResult`。改这里属于公共接口变动。
 - `src/daily_flow/actions.py`：输入网关与窗口租约（任务互斥）。
-- `src/daily_flow/journal.py`：领取前的待核记录（`configs/daily-pending.json`，旧版地产为 `configs/estate-pending.txt`）。结果不明时保留，任何模块都不得自动清除。
-- `src/daily_flow/journal_parse.py`：待核记录的只读解析（从已读出的字节解析字段、校验时间和格式）。纯函数，不读写文件；`journal.py` 继续导出原名。
+- `src/daily_flow/journal.py`：一轮任务共享的内存回执，领取前登记，结果不明时本轮不重发。每次启动都是新的，不读写文件。
+- `src/daily_flow/journal_parse.py`：操作标识和开箱进度共用的字段约束；`journal.py` 继续导出原名。
 - `src/daily_flow/template_match.py`、`ocr.py`、`frame_gate.py`：模板匹配、OCR 与画面确认的公共实现，功能模块复用，不重复封装。
 - `src/daily_flow/modules/`：各功能模块，按前缀分组（`training_*` 历练，`coffee_*` 咖啡工坊，`vine_*` 红藤秘弈，`hotel_*` 希尔伯特旅馆，以及 `signin`、`mail`、`roam`、`detective`、`estate` 等）。
 - `tests/test_architecture_interfaces.py` 检查模块间共用的接口。

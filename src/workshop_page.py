@@ -1,14 +1,17 @@
 """OK-SP 创意工坊。仅主动安装时才把包交给 ok-script。"""
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 import re
 from time import monotonic
 
-from src import workshop, workshop_axis, workshop_installed, workshop_library, workshop_routes
+from src import axis_local, workshop, workshop_axis, workshop_installed, workshop_library, workshop_routes
 from src import workshop_route_dialog as route_ui
 from src.workshop_cloud import Client, DEFAULT, Work
 
 TITLE = '创意工坊'
+CHECKING = '正在核对已安装作品的版本…'
+RECHECK = 600  # 再次进入工坊时，隔多久才重新联网查已安装作品的版本（秒）
 VIEWS = [('浏览作品', 'all'), ('我的投稿', 'mine'), ('我的收藏', 'saved'), ('我的订阅', 'follow'),
          ('已安装', 'installed')]
 SORT = [('最近更新', 'updated'), ('下载最多', 'downloads'), ('点赞最多', 'likes'), ('评分最高', 'rating')]
@@ -19,7 +22,7 @@ STATUS = {'published': '已发布', 'pending': '待审核', 'rejected': '已退�
 AXES = tuple((workshop_axis.KIND, schema) for schema in workshop_axis.SCHEMAS)
 PREVIEWS = dict.fromkeys(AXES, workshop_axis.preview)
 # 按钮、安装函数和功能页入口。安装只返回本地名称和副本编号。
-SAVERS = dict.fromkeys(AXES, ('安装到打轴', workshop_axis.install, '前往打轴'))
+SAVERS = dict.fromkeys(AXES, ('安装并选用', workshop_axis.install, '前往打轴'))
 ROUTE = (workshop_routes.KIND,workshop_routes.SCHEMA)
 PREVIEWS[ROUTE] = workshop_routes.preview_shared
 
@@ -31,6 +34,7 @@ def _save_route(payload, client, item):
 
 
 SAVERS[ROUTE] = ('保存到采集路线', _save_route, '选用路线')
+ONLY = '仅安装'
 # 数据作品下载、校验失败时给玩家看的原因。只用固定说法，不回显投稿里的文字（#378）。
 CHANGED = '下载到的内容和工坊登记的不一致，可能在传输中被改动，已拒绝。'
 UNAVAILABLE = '这个版本现在不能下载，可能还没发布、已下架或需要升级助手。'
@@ -107,6 +111,16 @@ def explained(operation, *, writing=False, item=None):
         raise ValueError(reason) from None
 
 
+def after_vote(item, key, value, latest):
+    """自己的选择以刚提交的为准，人数和均分用工坊的新结果。"""
+    changes = {key: value if key == 'stars' else bool(value)}
+    if isinstance(latest, Work) and (latest.number, latest.revision) == (item.number, item.revision):
+        changes.update({name: getattr(latest, name) for name in ('likes', 'ratings', 'rating', 'downloads')})
+    elif key == 'liked':
+        changes['likes'] = max(0, item.likes+value-int(item.liked))
+    return replace(item, **changes)
+
+
 def add_workshop(window):
     from ok.ui.qt.shell.lazy_page import LazyPage
     page = LazyPage(lambda: build_page(window, online=True))
@@ -168,18 +182,16 @@ def build_page(window, *, online=False, client=None, gallery=None):
 
     def cover(p):
         pix = QPixmap(224, 144)
-        small = p.id == 'oksp-energy'
         gradient = QLinearGradient(0, 0, 224, 144)
-        gradient.setColorAt(0, QColor('#412663' if small else '#13375b'))
-        gradient.setColorAt(1, QColor('#aa5bd1' if small else '#358b9f'))
+        gradient.setColorAt(0, QColor('#13375b'))
+        gradient.setColorAt(1, QColor('#358b9f'))
         painter = QPainter(pix)
         painter.fillRect(pix.rect(), gradient)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QColor(255, 255, 255, 65))
         for radius in (44, 56, 87, 94, 118):
             painter.drawEllipse(112-radius, 72-radius, radius*2, radius*2)
-        shape = 'bolt' if small else 'scan' if p.id=='oksp-coordinates' else 'grid'
-        painter.drawPixmap(84, 44, icon(shape, '#ffffff').pixmap(56, 56))
+        painter.drawPixmap(84, 44, icon('grid', '#ffffff').pixmap(56, 56))
         painter.end()
         pix.setDevicePixelRatio(2)
         return pix
@@ -210,6 +222,8 @@ def build_page(window, *, online=False, client=None, gallery=None):
             self.login_key = None
             self.entries = []
             self.first = online
+            self.checking = self.again = self.asking = False
+            self.checked_at = None
             self.tab = 'all'
             self.poller = QTimer(self)
             self.poller.setInterval(3500)
@@ -223,7 +237,7 @@ def build_page(window, *, online=False, client=None, gallery=None):
             except (OSError, ValueError, RecursionError):
                 bundled = ()
             self.bundled = bundled
-            self.populate(bundled, '随包目录')
+            self.populate(bundled, '本地目录')
 
         def original(self):
             outer = QVBoxLayout(self)
@@ -354,6 +368,7 @@ def build_page(window, *, online=False, client=None, gallery=None):
             cards.setSpacing(14)
             heading = QHBoxLayout()
             heading.addWidget(plain(f'共 {len(self.entries)} 套战斗轴 · 更新前会先核对版本' if self.entries
+                                    else '正在检查已安装的战斗轴…' if self.checking
                                     else '还没有从工坊安装战斗轴。'), 1)
             plugins = Button('插件在这里管理', None, 'subtle', 'small')
             plugins.clicked.connect(manage)
@@ -398,19 +413,67 @@ def build_page(window, *, online=False, client=None, gallery=None):
             cards.addStretch()
             self.library.setWidget(body)
 
-        def check_library(self, note=''):
-            if self.running or manager._busy:
+        def check_library(self):
+            if self.checking or self.asking:
+                self.again = True  # 手上这次查完、或确认框关掉后再查
                 return
-            self.working(True, '正在检查已安装的战斗轴…')
+            stale = self.checked_at is None or monotonic()-self.checked_at > RECHECK
+            self.checking, self.again = True, False
+            if stale and self.tab == 'installed' and not self.info.text():
+                self.info.setText(CHECKING)
+            self.start_check(stale)
 
-            def done(entries):
-                self.count_updates(entries)
-                if self.tab == 'installed':
-                    self.show_library()
-                self.working(False, note)
+        def start_check(self, online):
+            from PySide6.QtCore import QObject, QRunnable, Signal
+            # 只读，不占用插件管理器，也不锁住列表。
+            if not hasattr(self, 'checks'):
+                class Signals(QObject):
+                    finished = Signal(object, str, bool)
+                self.checks = Signals()
+                self.checks.finished.connect(self.end_check)
 
-            manager._start_job(lambda: explained(lambda: workshop_library.check(client), writing=True), done,
-                               on_error=lambda reason: self.failed('无法检查已安装作品', reason), quiet=True)
+            def read(signals=self.checks):
+                entries, reason = None, ''
+                try:
+                    entries = explained(lambda: workshop_library.check(client, online=online), writing=True)
+                except Exception as error:
+                    reason = str(error)
+                signals.finished.emit(entries, reason, online)
+            _cover_pool().start(QRunnable.create(read))
+
+        def end_check(self, entries, reason, online):
+            self.checking = False
+            if self.info.text() == CHECKING:
+                self.info.setText('')
+            if reason == workshop_library.STALE:
+                self.again = True  # 查的时候刚好装了新的
+            if self.again and not self.asking:
+                return self.check_library()
+            if self.asking:  # 确认框开着时不能换掉它背后的按钮
+                self.again = True
+                return
+            if entries is None:
+                self.checked_at = None
+                show_toast(self, reason, title='无法检查已安装作品', tone='danger', duration=8000)
+                if not self.running:
+                    self.info.setText('已安装作品检查失败，'+reason)
+                entries = self.entries
+            elif online:
+                self.checked_at = None if any(e.notice for e in entries) else monotonic()
+            self.count_updates(entries)
+            if self.tab == 'installed':
+                self.show_library()
+            else:
+                self.refresh_actions()
+
+        def refresh_actions(self):
+            """只换按钮上的状态，不动筛选、页码和滚动位置。"""
+            if self.gallery:
+                return self.gallery.refresh_actions()
+            at = self.scroll.verticalScrollBar().value()
+            self.build_rows()
+            self.filter(offset=self.offset)
+            self.scroll.verticalScrollBar().setValue(at)
 
         def change(self, item, action):
             if self.running or manager._busy:
@@ -443,8 +506,14 @@ def build_page(window, *, online=False, client=None, gallery=None):
             dialog = Dialog(self, action+'战斗轴？', message, ok_text=confirm, cancel_text='取消',
                             danger=action == '卸载', width=530, scroll_message=True)
             dialog.message_label.setTextFormat(Qt.PlainText)
-            accepted = dialog.exec()
+            self.asking = True
+            try:
+                accepted = dialog.exec()
+            finally:
+                self.asking = False
             dialog.deleteLater()
+            if self.again:
+                QTimer.singleShot(0, self, self.check_library)
             if not accepted:
                 return
 
@@ -454,12 +523,8 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 except ValueError as error:
                     return self.failed('没有'+action, str(error))
                 self.working(False, note)
-                tab = getattr(window, 'axis_tab', None)
-                if tab and tab.is_built():
-                    page = tab.page()
-                    current = page.names.currentText()
-                    page.reload(current if current in page.options() else '')
-                self.check_library(note)
+                self.reload_axis_page()
+                self.check_library()
 
             self.working(True, f'正在{action}…')
             def prepare():
@@ -557,9 +622,6 @@ def build_page(window, *, online=False, client=None, gallery=None):
 
         def populate(self, entries, status):
             self.items = entries
-            if self.tab == 'all':
-                ids = {p.id for p in entries}
-                self.items += tuple(p for p in workshop.EXAMPLES if p.id not in ids)
             self.categories()
             if self.gallery:
                 self.gallery.loaded()
@@ -585,16 +647,21 @@ def build_page(window, *, online=False, client=None, gallery=None):
             if client is None:
                 client = Client(previews=PREVIEWS)  # 战斗轴等纯数据格式只在这里登记（#378）
             super().showEvent(event)
-            if self.state != (installed(), pending_ids()):  # 卡片很费时，装过或删过插件才重搭
-                self.rebuild()
+            state = installed(), pending_ids()
+            if self.state != state:  # 卡片很费时，装过或删过插件才重搭
+                self.rebuild(state=state)
             if self.first:
                 self.first = False
+                if remembered := client.remembered():
+                    self.populate(remembered, '上次的目录')
                 QTimer.singleShot(0, self.fetch)
-            elif online and not self.running and not self.login_key:
+            elif online and not self.login_key and client.sync():
+                QTimer.singleShot(0, self.fetch)  # 在打轴页登录过，换成登录后的目录
+            elif online and not self.login_key:
                 QTimer.singleShot(0, self, self.check_library)
 
-        def rebuild(self, *_):
-            self.state = installed(), pending_ids()
+        def rebuild(self, *_, state=None):
+            self.state = state if state is not None else (installed(), pending_ids())
             self.header_text(len(self.state[0]))
             self.ordered = sorted(self.items, key=lambda x: getattr(x, self.sort.currentData(), 0), reverse=True)
             if self.gallery:
@@ -605,11 +672,29 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 return self.library_mode(True)
             self.filter(offset=self.offset if self.gallery and self.gallery.sheet else 0)
 
+        def local_copy(self, p):
+            """同一分享码装过的战斗轴。同一版优先，其次是版本最高的一份。"""
+            if (p.kind, p.schema) not in AXES:
+                return None
+            found = [e for e in self.entries if e.name and (e.row.origin, e.row.code) == (client.origin, p.code)]
+            return max(found, key=lambda e: (e.row.version == p.version, workshop.version(e.row.version)), default=None)
+
+        def in_use_axis(self, entry):
+            try:
+                return axis_local.selected(workshop_axis.data.Store()) == entry.name
+            except (OSError, ValueError):
+                return False
+
         def action(self, p):
             existing, pending = self.state
             cloud = isinstance(p, Work)
             if cloud and not p.is_plugin:
                 label, enabled = self.preview_action(p)
+                entry = self.local_copy(p) if enabled else None
+                if entry and entry.update and not entry.notice:
+                    return '更新', lambda: self.change(entry, '更新'), f'本地 {entry.row.version}，可更新到 {entry.latest.version}'
+                if entry:
+                    return '已安装', lambda: self.visit(entry.row.local_id), '到打轴页查看'
                 return label, (lambda: self.preview_data(p)) if enabled else None, '最低助手版本 '+p.minimum
             if (cloud and p.id in existing and p.id not in pending
                     and client.can_update(p, existing[p.id], get_ok_import_folder())):
@@ -650,7 +735,7 @@ def build_page(window, *, online=False, client=None, gallery=None):
                     info = metrics+'    '+'  '.join('#'+s for s in p.tags)
                     self.cards_by_id[p.revision] = glyph
                 else:
-                    author = p.repo or 'OK-SP   ·   随包示例'
+                    author = p.repo
                     info = p.description
                 text.addWidget(plain(p.category+'   ·   '+author))
                 text.addWidget(plain(info))
@@ -743,13 +828,19 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 self.cards_by_id[revision].setPixmap(pix)
 
         def dispose(self):
-            """页面销毁前停掉轮询和晚到的封面回调，不等待后台下载。"""
+            """页面销毁前停掉轮询和晚到的后台回调，不等待下载和检查。"""
             if hasattr(self, 'poller'):
                 self.poller.stop()
             covers = getattr(self, 'covers', None)
             if covers is not None:
                 try:
                     covers.loaded.disconnect(self.draw_cover)
+                except (RuntimeError, TypeError):
+                    pass
+            checks = getattr(self, 'checks', None)
+            if checks is not None:
+                try:
+                    checks.finished.disconnect(self.end_check)
                 except (RuntimeError, TypeError):
                     pass
 
@@ -783,7 +874,7 @@ def build_page(window, *, online=False, client=None, gallery=None):
             if saver and self.gallery and not self.gallery.sheet:
                 self.gallery.details(item)
             sheet = self.gallery and self.gallery.sheet
-            self.working(True, '正在校验数据作品…')
+            self.working(True, '正在核对作品内容…')
 
             cells = bool(sheet) and (item.kind, item.schema) in AXES
 
@@ -815,16 +906,16 @@ def build_page(window, *, online=False, client=None, gallery=None):
             self.working(False, f'{title}：{reason}')
             show_toast(self, reason, title=title, tone='danger', duration=8000)
 
-        def save_data(self, item, saver, *, use_route=False):
+        def save_data(self, item, saver, *, use=False):
             if self.running or manager._busy:
                 return self.info.setText('请等待当前操作完成后再安装。')
             _, save, go = saver
             route = (item.kind,item.schema)==ROUTE
+            use_axis = use and not route
+            use_route = use and route
             sheet = self.gallery and self.gallery.sheet
             watch = None
             if use_route:
-                if not route:
-                    return
                 try:
                     watch = route_ui.InstallWatch(self, window)
                 except workshop_routes.RouteUnavailable as exc:
@@ -836,7 +927,7 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 if route:
                     name = explained(lambda: save(payload, client, item), writing=True, item=item)
                     return name, workshop_routes.identity(payload), payload.get('material')
-                return explained(lambda: save(payload, client.origin, item), writing=True, item=item)
+                return explained(lambda: save(payload, client.origin, item, use=use_axis), writing=True, item=item)
 
             def done(result):
                 if watch:
@@ -861,11 +952,19 @@ def build_page(window, *, online=False, client=None, gallery=None):
                         return self.route_library()
                     self.visit(local_id)
                 note = (f'已保存「{name}」，请在采集路线中启用。' if route else
+                        f'已选用「{name}」，下一场战斗起生效。打轴开关没有改动，要用时到「辅助」里打开。' if use_axis else
                         f'已安装「{name}」，正在使用的轴没有改动。')
                 self.working(False, note)
+                if not route:
+                    self.reload_axis_page()
+                    self.checked_at = None  # 存下的版本里可能没有刚装的这一版
+                    self.check_library()
                 if sheet:
                     if self.gallery and self.gallery.sheet is sheet:
-                        sheet.saved(go, visit)
+                        if route or use_axis:
+                            sheet.saved(go, visit)
+                        else:
+                            sheet.saved('选用', lambda: self.save_data(item, saver, use=True), workshop_axis.USE_NOTICE)
                     return
                 dialog = Dialog(self, '已安装', '', ok_text=go, cancel_text='关闭')
                 dialog.message_label.setTextFormat(Qt.PlainText)
@@ -888,6 +987,13 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 if watch:
                     watch.close()
                 raise
+
+        def reload_axis_page(self):
+            tab = getattr(window, 'axis_tab', None)
+            if tab and tab.is_built():
+                page = tab.page()
+                current = page.names.currentText()
+                page.reload(current if current in page.options() else '')
 
         def visit(self, local_id):
             try:
@@ -935,8 +1041,11 @@ def build_page(window, *, online=False, client=None, gallery=None):
             dialog.set_cancel_visible(bool(saver))
             if route:
                 dialog.ok_button.setToolTip(route_ui.INSTALL_HINT)
-                dialog.add_button('save_route', '仅保存')
+                dialog.add_button('save_only', '仅保存')
                 dialog.body.addWidget(Label(route_ui.INSTALL_HINT, 'secondary', word_wrap=True))
+            elif saver:
+                dialog.ok_button.setToolTip(workshop_axis.USE_NOTICE)
+                dialog.add_button('save_only', ONLY)
             if cloud and item.status == 'published':
                 line = QHBoxLayout()
                 for key, label in VOTES:
@@ -960,12 +1069,8 @@ def build_page(window, *, online=False, client=None, gallery=None):
             chosen = dialog.exec()
             choice = dialog.choice
             dialog.deleteLater()
-            if route and chosen:
-                return self.save_data(item, saver, use_route=True)
-            if route and choice == 'save_route':
-                return self.save_data(item, saver)
-            if chosen and saver:
-                return self.save_data(item, saver)
+            if saver and (chosen or choice == 'save_only'):
+                return self.save_data(item, saver, use=bool(chosen))
             self.choose(item, choice, stars.currentData() if choice == 'stars' else None)
 
         def choose(self, item, choice, rating=None):
@@ -987,12 +1092,28 @@ def build_page(window, *, online=False, client=None, gallery=None):
                     return self.info.setText('请等待当前操作完成。')
                 value = rating if choice=='stars' else int(not getattr(item, choice))
                 self.working(True,'正在保存…')
-                def done(_):
+
+                def send():
+                    client.vote(item, choice, value)
+                    try:
+                        return client.by_code(item.number)  # 只取这一件的新人数和均分，不重读整个目录
+                    except Exception:
+                        return None
+
+                def done(latest):
+                    changed = after_vote(item, choice, value, latest)
                     self.working(False, '已保存')
                     if self.gallery and self.gallery.sheet and self.gallery.sheet.stats == item:
-                        self.gallery.sheet.voted(choice, value)
-                    self.fetch()
-                manager._start_job(lambda: client.vote(item,choice,value),done,
+                        self.gallery.sheet.stats = changed
+                    gone = self.tab == choice and not value
+
+                    def same(p):  # 详情可能比目录新，只比作品和修订
+                        return isinstance(p, Work) and (p.number, p.revision) == (item.number, item.revision)
+                    self.items = tuple(changed if same(p) else p for p in self.items if not (gone and same(p)))
+                    self.rebuild()
+                    if self.gallery and self.gallery.sheet:
+                        self.gallery.sheet.refresh()
+                manager._start_job(send, done,
                                    on_error=lambda _:self.working(False,'操作失败，请重新登录或稍后重试。'),quiet=True)
 
         def working(self, value, text):
@@ -1017,6 +1138,8 @@ def build_page(window, *, online=False, client=None, gallery=None):
             if self.running or manager._busy or self.login_key:
                 self.reset_tab()
                 return
+            if self.tab == tab:
+                self.checked_at = None  # 主动刷新，版本也重新联网查
             if tab == 'installed':
                 if self.tab != tab:
                     self.catalog_tab, self.tab = self.tab, tab
@@ -1031,36 +1154,24 @@ def build_page(window, *, online=False, client=None, gallery=None):
                 self.reset_tab()
                 self.login()
                 return
-            if self.gallery:
-                self.gallery.loading()
+            if self.gallery and not (self.tab == tab and any(isinstance(p, Work) for p in self.items)):
+                self.gallery.loading()  # 已有同一份目录时留着看，不换成占位图
             self.working(True, '正在读取社区目录…')
 
-            checks, problem = [], ''
-
-            def read_catalog():
-                nonlocal checks, problem
-                try:
-                    checks = explained(lambda: workshop_library.check(client), writing=True)
-                except ValueError as error:
-                    problem = str(error)
-                return client.listing(tab)
-
             def done(data):
-                self.count_updates(checks)
                 entries, self.user = data
                 self.tab = tab
                 self.working(False, '')
                 self.populate(entries, '社区目录已刷新')
-                if problem:
-                    self.info.setText('已安装作品检查失败，'+problem)
+                self.check_library()
 
             def failed(_):
-                self.count_updates(checks)
                 self.reset_tab()
                 self.working(False, '社区暂不可用，已保留当前目录。可稍后刷新。')
                 if self.gallery:
                     self.gallery.offline()
-            manager._start_job(read_catalog, done, on_error=failed, quiet=True)
+                self.check_library()
+            manager._start_job(lambda: client.listing(tab), done, on_error=failed, quiet=True)
 
         def install(self, item, *, upgrade=False):
             if isinstance(item, Work) and not item.is_plugin:

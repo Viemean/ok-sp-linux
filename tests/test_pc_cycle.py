@@ -66,7 +66,8 @@ class PcCycleTests(unittest.TestCase):
             confirm.return_value = True
             for blocker in ('obtained', 'close_text', 'menu_anchor', 'menu_label', 'events_anchor'):
                 hits.add(blocker)
-                self.assertEqual(read_pc(frame, self.task, None, 'signin'), Snapshot())
+                expected = Snapshot(payload=('弹窗',)) if blocker in ('obtained', 'close_text') else Snapshot()
+                self.assertEqual(read_pc(frame, self.task, None, 'signin'), expected)
                 hits.remove(blocker)
             for remaining in (set(), {'mail_footer'}, {'mail_footer', 'hud_h'}):
                 hits.clear()
@@ -623,6 +624,13 @@ class MailEscRetryTests(unittest.TestCase):
         self.assertTrue(result.returned_menu)
         self.assertEqual(result.status, ModuleStatus.COMPLETED)
 
+    def test_retry_landing_on_menu_with_small_entry_jitter(self):
+        shifted = page(MENU, (Target('mail_entry', (1416, 325)),))
+        result = self.run_phases((self.menu,), (self.done,), (self.done,), (self.menu, shifted) * 50,
+                                 keep_menu=True)
+        self.assert_clean(result, ['mail_entry', ESC, ESC], home=False)
+        self.assertTrue(result.returned_menu)
+
     def test_delayed_switch_inside_settle_window_is_not_retried(self):
         for path in ((self.done,)*14 + (self.home,),
                      (self.done, Snapshot(), Snapshot(), self.done, Snapshot(), self.bare_menu, self.home),
@@ -699,7 +707,7 @@ class MailEscRetryTests(unittest.TestCase):
                     self.assertIn('窗口失焦或用户接管，未补按 Esc 返回，本项已停止', result.note)
                 if hook is pending:
                     self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
-                    self.journal.path.unlink()
+                    self.journal.join_round(ActionJournal(self.journal.path))
 
     def test_repeated_capture_is_not_independent_evidence(self):
         result = self.run_phases((self.menu,), (self.done,), (self.home,), frozen_after=2)
@@ -1073,7 +1081,7 @@ class OverlayCloseOcrFallbackTests(unittest.TestCase):
             return None
 
         with patch.object(pc_ui, 'unique_hit', fake_hit):
-            return pc_ui.read_pc(frame, task, object(), 'mail')
+            return pc_ui.read_pc(frame, task, None, 'mail')
 
     def test_title_with_close_ocr_fallback_detects_overlay(self):
         snap = self._read_overlay(True, '点击空白区域关闭')
@@ -1084,3 +1092,192 @@ class OverlayCloseOcrFallbackTests(unittest.TestCase):
         snap = self._read_overlay(False, '点击空白区域关闭')
         self.assertNotEqual(snap.page, OVERLAY)
         self.assertEqual(snap.targets, ())
+
+
+class PresendRecheckTests(unittest.TestCase):
+    """菜单奖励公共发动作层：动作前明确 PRESEND_REJECTED 时限时重确认两帧再试，不重发已提交动作。"""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.journal = ActionJournal(root / 'action.json', root / 'estate.txt')
+        self.now = 0.0
+        self.task = SimpleNamespace(info_set=lambda *_: None, sleep=self._sleep)
+        self.gateway = ActionGateway(self.task, self.journal)
+        self.gateway.clock = lambda: self.now
+        self.sent = []
+        self.calls = []
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+
+    def _sleep(self, seconds):
+        self.now += seconds
+
+    def _run(self, module, phases, *, step=0.0, raise_in_driver=None):
+        """phases[i] 为第 i 次驱动发送前依次给出的帧列表，末帧重复。"""
+        self.sent.clear()
+        self.calls.clear()
+        it = iter(phases)
+        frames = iter(next(it))
+        last = None
+
+        def read():
+            nonlocal last
+            self.now += step
+            last = next(frames, last)
+            return last
+
+        def send(key, targets):
+            nonlocal frames
+            self.calls.append((key, targets))
+            if raise_in_driver and key == raise_in_driver:
+                raise RuntimeError('动作前页面或目标变化，本次未发送。')
+            self.sent.append(key)
+            nxt = next(it, None)
+            if nxt is not None:
+                frames = iter(nxt)
+
+        with WindowLeaseManager().acquire() as lease:
+            return module(Profile(execution_scope=PC)).execute(
+                self.task, lease, self.gateway, SimpleNamespace(send=send), read)
+
+    def test_single_frame_miss_before_action_recovers_across_pc_modules(self):
+        from src.daily_flow.modules.menu_rewards import ACHIEVEMENT, SECOND, AchievementModule, ReputationModule, REPUTATION
+        from src.daily_flow.modules.reward_types import UNREAD
+
+        home = page(HOME)
+        # 1) 邮件：点入口前、点领取前各一帧漏读，重新确认两帧后正常完成且只领取一次。
+        mail_menu = page(MENU, (Target('mail_entry', (1414, 326)),))
+        mail_ready = page(MAIL, (Target('mail_all', (380, 980)),), ('all_ready',))
+        mail_done = page(MAIL, payload=('all_done',))
+        res_mail = self._run(MailModule, [
+            [mail_menu, mail_menu, Snapshot(), mail_menu, mail_menu, mail_menu],
+            [mail_ready, mail_ready, Snapshot(UNREAD, payload=('邮件',)), mail_ready, mail_ready, mail_ready],
+            [mail_done],
+            [home],
+        ])
+        self.assertEqual(self.sent, ['mail_entry', 'mail_all', ESC])
+        self.assertEqual(res_mail.status, ModuleStatus.COMPLETED)
+        self.assertEqual(res_mail.verified_actions, 1)
+        self.assertTrue(res_mail.returned_home)
+        self.assertFalse(self.journal.has_pending())
+
+        # 2) 活动签到：点领取前一帧漏读，恢复后只领一次。
+        sign_menu = page(MENU, (Target('events_entry', (449, 481)),))
+        sign_ready = page(SIGN, (Target('signin_claim', (818, 772)),), (DONE, READY) + (WAIT,) * 5)
+        sign_done = page(SIGN, (), (DONE, DONE) + (WAIT,) * 5)
+        res_sign = self._run(SignInModule, [
+            [sign_menu],
+            [sign_ready, sign_ready, Snapshot(), sign_ready, sign_ready, sign_ready],
+            [sign_done],
+            [home],
+        ])
+        self.assertEqual(self.sent, ['events_entry', 'signin_claim', ESC])
+        self.assertEqual(res_sign.verified_actions, 1)
+        self.assertTrue(res_sign.returned_home)
+
+        # 3) 城中漫游：点领取前一帧漏读，恢复后只领一次。
+        tiers = (100, 80, 60, 40, 20)
+        roam_ready = page(ROAM, (Target('roam_claim', (1542, 364)),), (100, (('任务甲', 60),), (), tiers, ()))
+        roam_done = page(ROAM, payload=(160, (), (), tiers, ()))
+        res_roam = self._run(RoamModule, [
+            [roam_ready, roam_ready, Snapshot(), roam_ready, roam_ready, roam_ready],
+            [roam_done],
+            [home],
+        ])
+        self.assertEqual(self.sent, ['roam_claim', ESC])
+        self.assertEqual(res_roam.status, ModuleStatus.COMPLETED)
+        self.assertEqual(res_roam.verified_actions, 1)
+        self.assertTrue(res_roam.returned_home)
+
+        # 4) 声望/成就：翻页/点入口前一帧漏读，恢复后继续。
+        rep_menu = page(MENU, (Target('rep_entry', (960, 210)),), (38,))
+        rep_done = page(REPUTATION, payload=('done', 38, 38, None))
+        res_rep = self._run(ReputationModule, [
+            [rep_menu, rep_menu, Snapshot(), rep_menu, rep_menu, rep_menu],
+            [rep_done],
+            [home],
+        ])
+        self.assertEqual(self.sent, ['rep_entry', ESC])
+        self.assertEqual(res_rep.status, ModuleStatus.SKIPPED_NO_WORK)
+
+        ach_first = page(MENU, (Target('menu_arrow', (1680, 518)),))
+        ach_second = page(SECOND, (Target('menu_back', (240, 516)), Target('achievement_entry', (1467, 453))))
+        ach_gone = page(ACHIEVEMENT, payload=('gone',))
+        res_ach = self._run(AchievementModule, [
+            [ach_first, ach_first, Snapshot(), ach_first, ach_first, ach_first],
+            [ach_second],
+            [ach_gone],
+            [home],
+        ])
+        self.assertEqual(self.sent, ['menu_arrow', 'achievement_entry', ESC])
+        self.assertEqual(res_ach.status, ModuleStatus.SKIPPED_NO_WORK)
+
+    def test_persistent_mismatch_or_deadline_stops_without_click(self):
+        mail_menu = page(MENU, (Target('mail_entry', (1414, 326)),))
+        mail_ready = page(MAIL, (Target('mail_all', (380, 980)),), ('all_ready',))
+
+        # 1) 反复抖动超过重试次数上限：绝不点击，记录具体原因且无待核验。
+        flicker = [mail_ready, mail_ready, Snapshot()] * 5 + [Snapshot()]
+        res = self._run(MailModule, [[mail_menu], flicker])
+        self.assertEqual(self.sent, ['mail_entry'])
+        self.assertEqual(res.status, ModuleStatus.FAILED)
+        self.assertIn('提交前复读与已确认页面不一致 3 次，未发送', res.note)
+        self.assertTrue(res.navigation_only)
+        self.assertFalse(self.journal.has_pending())
+
+        # 2) 单步共用同一截止时间：每帧 2.6 秒，重读超 5 秒后立刻超时停下，不因刷新而延期。
+        self.now = 0.0
+        res_timeout = self._run(MailModule, [
+            [mail_menu],
+            [mail_ready, mail_ready, Snapshot(), mail_ready, mail_ready, mail_ready],
+            [page(HOME)],
+        ], step=2.6)
+        self.assertNotIn('mail_all', self.sent)
+        self.assertEqual(res_timeout.status, ModuleStatus.FAILED)
+        self.assertIn('动作超时，未发送', res_timeout.note)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_never_retries_after_driver_entry_or_with_pending_or_overlay(self):
+        mail_menu = page(MENU, (Target('mail_entry', (1414, 326)),))
+        mail_ready = page(MAIL, (Target('mail_all', (380, 980)),), ('all_ready',))
+        overlay = Snapshot(OVERLAY, (Target(CLOSE, (960, 910)),))
+
+        # 1) 已进入驱动后报错（即使异常文本相同）：绝不重试，保留待核验记录。
+        res_entered = self._run(MailModule, [
+            [mail_menu],
+            [mail_ready] * 10,
+        ], raise_in_driver='mail_all')
+        self.assertEqual([k for k, _ in self.calls], ['mail_entry', 'mail_all'])
+        self.assertEqual(res_entered.status, ModuleStatus.UNCERTAIN)
+        self.assertTrue(self.journal.has_pending())
+
+        # 2) 动作前复读出现弹窗（OVERLAY / 弹窗碎片）：即使后面恢复原页也不重试领取。
+        self.journal = ActionJournal(self.journal.path.parent / 'a2.json', self.journal.path.parent / 'e2.txt')
+        self.gateway = ActionGateway(self.task, self.journal)
+        self.gateway.clock = lambda: self.now
+        for blocker in (overlay, Snapshot(payload=('弹窗',))):
+            with self.subTest(blocker=blocker):
+                res_pop = self._run(MailModule, [
+                    [mail_menu],
+                    [mail_ready, mail_ready, blocker] + [mail_ready] * 10,
+                    [page(HOME)],
+                ])
+                self.assertNotIn('mail_all', self.sent)
+                self.assertEqual(self.sent, ['mail_entry', ESC])
+                self.assertEqual(res_pop.status, ModuleStatus.FAILED)
+                self.assertFalse(self.journal.has_pending())
+
+        # 3) 已有待核验记录（关闭奖励弹层续步）遇到复核不符：绝不重试，也不重复领取。
+        self.journal = ActionJournal(self.journal.path.parent / 'a3.json', self.journal.path.parent / 'e3.txt')
+        self.gateway = ActionGateway(self.task, self.journal)
+        self.gateway.clock = lambda: self.now
+        res_pending = self._run(MailModule, [
+            [mail_menu],
+            [mail_ready],
+            [overlay, overlay, Snapshot(), overlay, overlay, overlay],
+        ])
+        self.assertEqual(self.sent, ['mail_entry', 'mail_all'])
+        self.assertEqual(res_pending.status, ModuleStatus.UNCERTAIN)
+        self.assertTrue(self.journal.has_pending())

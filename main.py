@@ -20,6 +20,8 @@ def create_app(config):
     install_template_scale()
     from src.ocr_button import install as install_ocr_button
     install_ocr_button()
+    from src.ocr_threads import install_executor as install_ocr_threads
+    install_ocr_threads()
     from src.log_export import install as install_log_export
     install_log_export()
     config['global_configs'] = [ConfigOption(
@@ -40,15 +42,17 @@ def create_app(config):
     if first:
         options = app.global_config.get_config(basic_options)
         options['Auto Resize Game Window'] = False
+    apply_daily_startup(app, config)
     return app
 
 
 def apply_daily_startup(app, config):
-    if (config.get('oksp_start_from_ui') and not config.get('child_session')
+    if not (config.get('oksp_start_from_ui')
             and not app.args.get('task') and not app.args.get('headless')
             and any(name == 'DailyUnifiedTask' for _, name in config.get('onetime_tasks', ()))
             and app.global_config.get_config('高级').get('启动助手后自动运行一键日常') is True):
-        app.args['task'] = 'DailyUnifiedTask'
+        return
+    app.args['task'] = 'DailyUnifiedTask'
 
 
 def register_tasks(config, *, combat=False, activities=False):

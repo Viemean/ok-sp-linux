@@ -78,6 +78,20 @@ class SharedBudgetTests(unittest.TestCase):
         self.assertEqual(budget.pending, 'coffee:1')
         self.assertEqual(budget.spent, 0)
 
+    def test_settled_balance_needs_a_verified_charge_and_is_not_a_reading(self):
+        budget = ResourceBudget(300, 0)
+        self.assertIsNone(budget.settled_balance)
+        budget.begin('a', 120, balance=200, authorized=120)
+        self.assertIsNone(budget.settled_balance)       # 还在等核验
+        budget.confirm_charge('a', 120, verified=True)
+        self.assertEqual((budget.settled_balance, budget.balance), (80, None))      # 推算的不算余额读数
+        budget.begin('b', 60, balance=82, authorized=60)
+        budget.confirm('b', balance=22, verified=True)
+        budget.begin('c', 20, balance=23, authorized=20)
+        budget.withdraw_unsent('c')
+        self.assertEqual(budget.settled_balance, 22)
+        self.assertEqual(ResourceBudget.resume(budget.snapshot()).settled_balance, 22)
+
 
 class DailyLedgerTests(unittest.TestCase):
     def test_legacy_config_and_rejected_values(self):
@@ -160,7 +174,7 @@ class DailyLedgerTests(unittest.TestCase):
             self.assertTrue(shared.locked)
             self.assertEqual(shared.idle_trip.available(balance=200, authorized=40), 0)
             self.assertEqual(shared.energy.available(balance=200, authorized=60), 60)
-            self.assertIn('待核验', list(shared.summary())[1])
+            self.assertIn('未确认', list(shared.summary())[1])
             self.assertTrue(scope.has_pending())
             self.assertTrue(token)
 
@@ -184,7 +198,7 @@ class DailyLedgerTests(unittest.TestCase):
             return
         from src.look import advanced, desk_meta
         self.assertFalse(any(rb.ENABLED in row[5] for _, rows in desk_meta.daily_items(task) for row in rows))
-        groups = advanced.sections('日常', {'DailyUnifiedTask': task})
+        groups = advanced.sections('通用', {'DailyUnifiedTask': task})
         fields, = [keys for _, owner, keys in groups if owner is task and rb.ENABLED in keys]
         self.assertFalse(task.config[rb.ENABLED])
         self.assertTrue(set(rb.MAXIMUM).isdisjoint(desk_meta.shown(task, fields)))

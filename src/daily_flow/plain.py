@@ -10,9 +10,9 @@ import re
 
 from src.daily_flow import consumption_plan as cp, daily_order, roam_topup
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
-from src.daily_flow.journal import _SCOPES
+from src.daily_flow.modules import weekly_review
 from src.daily_flow.modules.gift_plan import NAMES
-from src.daily_flow.report import DailyReport, blocked_by_previous, pending_summary
+from src.daily_flow.report import DailyReport
 
 _WEEK = daily_order.KEYS['weekly_review']
 _REPORTS = Path('reports/daily')
@@ -68,16 +68,20 @@ def _choice(config, key):
             return energy
         return '选打哪个副本', ''
     goal = config.get(cp.GOAL) is True
+    reserve = cp.training_reserve_summary(config)
+    prefix = f'{reserve}，' if reserve else ''
     if mode == cp.MODE_LEGACY:
         fee = 30 if config[cp.RATE] == cp.SINGLE else 60
         runs = (config.get(cp.BUDGET, 180) or fee) // fee
-        return '', f'最多 {runs} 场，{runs * fee} 精力'
+        return '', f'{prefix}最多 {runs} 场，{runs * fee} 精力'
     if mode == cp.MODE_ALL:
-        if goal:
-            return '', '全部花完，按培养目标打'
-        return '', f'全部花完，打 {len(cp.training_all_targets_from_config(config))} 个副本'
+        target = '按培养目标打' if goal else f'打 {len(cp.training_all_targets_from_config(config))} 个副本'
+        return '', f'{prefix}其余{target}' if reserve else f'全部花完，{target}'
     entries = cp.training_count_entries_from_config(config)
     total = sum(amount for _, amount in entries)
+    if reserve:
+        target = '按培养目标' if goal else f'{len(entries)} 个副本'
+        return '', f'{prefix}最多花 {total} 精力，{target}'
     text = f'按培养目标，花 {total} 精力' if goal else f'{len(entries)} 个副本，共 {total} 精力'
     return '', text if len(text) <= 17 else text.replace(' ', '')
 
@@ -87,12 +91,24 @@ def missing(task, key):
 
 
 def summary(task, key):
+    if key == daily_order.EXTRAS['extra_hotel']:
+        config = task.config
+        runs = config.get('刷取次数', 1)
+        if config.get('自动领取宝箱奖励') is not True:
+            rounds = max(1, min(99, runs)) if type(runs) is int else 1
+            return f'每周报酬 {rounds} 轮，不领宝箱'
+        multiple = config.get('领奖倍率', '单倍领取')
+        rate = {'单倍领取': '单倍', '双倍领取': '双倍'}.get(multiple, '请检查倍率')
+        count = '刷到精力用完' if runs == 0 else f'刷 {runs} 次'
+        return f'刷宝箱领奖 · {rate} · {count}'
     need, text = _choice(task.config, key)
+    if key == _WEEK and not need:
+        return weekly_review.progress_summary(task) or text
     return f'还差一步：{need}' if need else text
 
 
 _PENDING = Say('look', '前面停了，没轮到')
-_UNCERTAIN = Say('look', '可能领到了，去游戏里看一眼')
+_UNCERTAIN = Say('look', '没看清结果，本轮跳过')
 _CHECK = Say('look', '结果还不清楚，先看游戏')
 _BATTLE = Say('look', '已开战，先去游戏里看一眼')
 _PANEL = Say('look', '先去游戏里看一眼')
@@ -150,6 +166,8 @@ def _result(module, status, note='', verified=0, actions=0):
         return Say('none', {'gift': '今天送过了', 'estate_assist': '人都派出去了',
                             'training': '精力不够，没打'}.get(module, '没有可领的'))
     if status == 'skipped_cooldown':
+        if module == 'weekly_review' and (weekly_review.FULL_NOTE in note or weekly_review.PLAN_DONE in note):
+            return Say('ok', '本周计划已完成')
         clock = re.search(r'([0-9]{1,2}):([0-5][0-9])', note)
         return Say('none', f'还要等 {int(clock[1])}:{clock[2]}' if clock else '还没到时间')
     if status == 'partial':
@@ -200,22 +218,7 @@ def _manual(notes):
                for note in notes)
 
 
-def _previous(report):
-    if not report or not blocked_by_previous(report):
-        return ''
-    # 原文写「操作=」，存档脱敏后写「操作 」。只显示已知名称。
-    note = report.notes[0]
-    match = re.search(r'操作[= ]([\w.-]+):', note)
-    if not match:
-        match = re.search(r'daily-pending-([\w-]+)\.json', note)
-    if match:
-        return _SCOPES.get(match[1].replace('-', '_'), '操作')
-    if 'estate-pending.txt' in note:
-        return '城市地产'
-    return '咖啡工坊' if note.startswith('存在未核验的咖啡工坊') else '操作'
-
-
-def _row(row, previous):
+def _row(row, previous=None):
     if previous and row.status is ModuleStatus.UNCERTAIN:
         return _BLOCKED
     return _result(row.module_id, row.status, row.note or '', row.verified_actions, row.actions)
@@ -249,12 +252,6 @@ def _read_report(path):
         return None
     stopped = data.get('overall_status') in ('interrupted', 'stopped')
     # 旧地产提示存档后不再以文件名开头，还原成整轮判断能识别的同一句。
-    legacy = '存在旧的 estate-pending.txt'
-    if notes and notes[0] == pending_summary(legacy):
-        for row in data['modules']:
-            if row.get('note') == notes[0]:
-                row['note'] = legacy
-        notes[0] = legacy
     report = DailyReport('', '', notes=notes, pending=data.get('pending') is True,
                          action_count=data.get('action_count', 0))
     for row in data['modules']:
@@ -268,7 +265,7 @@ def _read_report(path):
             status = 'failed'
         report.modules.append(ModuleResult(module, ModuleStatus(status), note=note,
                                            actions=actions, verified_actions=count))
-    previous = _previous(report)
+    previous = ''
     result = {daily_order.KEYS[row.module_id]: _row(row, previous) for row in report.modules
               if row.module_id in daily_order.KEYS}
     return result, finished, stopped or _manual(notes) or _manual(row.note for row in report.modules), previous
@@ -294,7 +291,7 @@ def _view(task):
     if report is None and not running:
         return _recent()
     progress = daily_order.progress(task)
-    previous = _previous(report)
+    previous = ''
     now = getattr(task, 'daily_now', None)
     skips = getattr(task, '_build_skips', None)
     rows = list(skips) if isinstance(skips, list) else []
@@ -320,7 +317,15 @@ def _view(task):
 
 def cards(task):
     result, finished, _, _ = _view(task)
-    return {} if finished and finished.date() != datetime.now().date() else dict(result)
+    cards = {} if finished and finished.date() != datetime.now().date() else dict(result)
+    # 最近一轮的普通结果会盖住卡片小结。刷新或清缓存后恢复计划，保留运行中和待核提醒。
+    weekly = cards.get(_WEEK)
+    if weekly and weekly.kind == 'ok' and cp.weekly_plan(task.config).ok:
+        if text := weekly_review.progress_summary(task):
+            cards[_WEEK] = Say('ok', text)
+        else:
+            del cards[_WEEK]
+    return cards
 
 
 def _when(finished):
@@ -337,8 +342,6 @@ def _when(finished):
 
 def headline(task):
     result, finished, stopped, previous = _view(task)
-    if previous:
-        return [(_when(finished) + '未开始。', ''), (f'请先去游戏里查看上次的{previous}', 'look')]
     if not result:
         return []
     counts = Counter(say.kind for say in result.values())
@@ -348,7 +351,7 @@ def headline(task):
                      min(total, total - counts['wait'] + 1))
         return [(f'正在做第 {index} 项，共 {total} 项', 'now')]
     line = [(_when(finished) + ('停下了。' if stopped else '跑完。'), '')]
-    for kind, phrase in [('ok', '做好 {} 项'), ('none', '{} 项没有可领的'), ('look', '{} 项要你看一眼')]:
+    for kind, phrase in [('ok', '做好 {} 项'), ('none', '{} 项没有可领的'), ('look', '{} 项未确认')]:
         if counts[kind]:
             line.append((phrase.format(counts[kind]) + '，', kind))
     text, kind = line[-1]
@@ -361,7 +364,7 @@ def advice(task, key):
     if not say or say.kind != 'look' or say == _UNSET:
         return ''
     if say == _UNCERTAIN:
-        return '去游戏里看一眼有没有到账。'
+        return '没看清结果，本轮跳过。'
     if say in (_BATTLE, _CHECK, _PANEL):
         return '先去游戏里确认结果。'
     if say == _PENDING:

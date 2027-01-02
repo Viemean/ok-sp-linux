@@ -10,7 +10,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from src import workshop_cloud as cloud, workshop_page as page, workshop_route_data as schema
-from src import workshop_routes as routes
+from src import workshop_publish, workshop_routes as routes
 from src.daily_flow.modules import atlas_points, gather_route
 from tests.test_workshop_cloud import record
 
@@ -74,7 +74,11 @@ class CommunityRouteTests(TestCase):
         self.enterContext(patch.object(routes, 'catalog', return_value=({'材料甲', '材料乙'}, set(ports))))
         self.template = self.enterContext(patch.object(atlas_icons, 'has_template', return_value=True))
         self.http = self.enterContext(patch('requests.request', side_effect=AssertionError('未预期的 HTTP 请求')))
+        self.enterContext(patch('requests.Session.request', self.http))
         self.client = cloud.Client('https://workshop.invalid', self.root/'模拟登录', previews=page.PREVIEWS)
+
+    def mine(self):
+        return response({'items': [], 'user': {'login': 'Helper'}})
 
     def reply(self, *responses):
         self.http.reset_mock()
@@ -184,7 +188,7 @@ class CommunityRouteTests(TestCase):
                         routes.read(self.path)
                     self.client.token = 'offline-test'
                     with self.assertRaises(ValueError):
-                        self.client.request('publish', {}, route_file=blob+b' ')
+                        self.client.request('publish', {}, upload=blob+b' ', kind='gather_route')
                     self.assertEqual(self.http.call_count, 1)
 
     def test_listing_code_preview_and_download_share_the_same_payload(self):
@@ -239,11 +243,11 @@ class CommunityRouteTests(TestCase):
             routes.publish(self.client, shared(), '测试路线')
         blob = package(shared())
         with self.assertRaises(ValueError):
-            self.client.request('publish', {}, route_file=blob)
+            self.client.request('publish', {}, upload=blob, kind='gather_route')
         self.client.token = 'offline-test'
         for endpoint, public in [('publish', True), ('publish/quota', False)]:
             with self.assertRaises(ValueError):
-                self.client.request(endpoint, {}, route_file=blob, public=public)
+                self.client.request(endpoint, {}, upload=blob, kind='gather_route', public=public)
         for text in ('  ', '长'*1601):
             with self.assertRaises(ValueError):
                 routes.publish(self.client, shared(), text)
@@ -251,17 +255,18 @@ class CommunityRouteTests(TestCase):
         for quota in [[], {}, dict(routeLimit=1, remaining=1), dict(routeLimit=cloud.ROUTE_LIMIT),
                       *(dict(routeLimit=cloud.ROUTE_LIMIT, remaining=n) for n in (0, -1, True, '1'))]:
             with self.subTest(quota=quota):
-                self.reply(response(quota))
+                self.reply(self.mine(), response(quota))
                 with self.assertRaises(ValueError):
                     routes.publish(self.client, shared(), '测试路线')
-                self.assertEqual(self.http.call_count, 1)
-                self.assertEqual(self.http.call_args.args[0], 'GET')
+                self.assertEqual([call.args[0] for call in self.http.call_args_list], ['GET', 'GET'])
 
     def test_submit_once_with_only_shared_json(self):
         self.client.token = 'offline-test'
-        self.reply(response(dict(routeLimit=cloud.ROUTE_LIMIT, remaining=1)), response({'code': 'SP-18'}, 201))
+        self.reply(self.mine(), response(dict(routeLimit=cloud.ROUTE_LIMIT, remaining=1)),
+                   response({'code': 'SP-18'}, 201))
         self.assertEqual(routes.publish(self.client, self.recording(), '  合成测试  '), 'SP-18')
-        quota, post = self.http.call_args_list
+        mine, quota, post = self.http.call_args_list
+        self.assertTrue(mine.args[1].endswith('/works?tab=mine'))
         self.assertTrue(quota.args[1].endswith('/publish/quota'))
         self.assertEqual(post.args, ('POST', 'https://workshop.invalid/api/v1/publish'))
         self.assertFalse(post.kwargs['allow_redirects'])
@@ -278,8 +283,9 @@ class CommunityRouteTests(TestCase):
         replies += [(201, value) for value in [[], {}, {'code': 'SP-0'}, {'code': '18'}, {'code': 'SP-18\n'},
                                               b'{"code":"SP-18","code":"SP-19"}']]
         for status, body in replies:
-            with self.subTest(status=status, body=body):
-                self.reply(response(dict(routeLimit=cloud.ROUTE_LIMIT, remaining=1)), response(body, status))
+            with self.subTest(status=status, body=body), patch.dict(workshop_publish.unconfirmed):
+                self.reply(self.mine(), response(dict(routeLimit=cloud.ROUTE_LIMIT, remaining=1)),
+                           response(body, status))
                 with self.assertRaises(ValueError):
                     routes.publish(self.client, shared(), '合成测试')
-                self.assertEqual([call.args[0] for call in self.http.call_args_list], ['GET', 'POST'])
+                self.assertEqual([call.args[0] for call in self.http.call_args_list], ['GET', 'GET', 'POST'])
